@@ -102,7 +102,7 @@ class ActorRunner:
         dispatcher: VCSDispatcher,
         llm_client: Any,
         model_name: str,
-        max_turns: int = 3,
+        max_turns: int = 10,
         scan_min_span_sec: float = 60.0,
     ) -> None:
         self.dispatcher = dispatcher
