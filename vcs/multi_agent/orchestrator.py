@@ -298,19 +298,37 @@ class MultiAgentCoordinator:
         reports: List[ActorReport] = []
         actor_histories: Dict[str, List[Dict[str, Any]]] = {}
 
-        if len(hypotheses) == 1:
-            rep, hist = self.actor_runner.run(
-                hypothesis=hypotheses[0],
-                question=question,
-                video_path=video_path,
-                duration_sec=state.duration_sec,
-                state=state,
-                session_id=session_id,
-                subtitles=subtitles,
-                phase=phase,
+        def _failed_report(hyp: Hypothesis, exc: Exception) -> ActorReport:
+            err_msg = str(exc) or repr(exc)
+            state.log(f"[Actor {hyp.hypothesis_id}] ERROR: {err_msg}")
+            return ActorReport(
+                hypothesis_id=hyp.hypothesis_id,
+                status="NOT_FOUND",
+                candidate_answer=None,
+                confidence="low",
+                evidences=[],
+                uncertainties=f"Actor failed: {err_msg}",
+                covered_intervals=[],
+                used_frames=0,
             )
+
+        if len(hypotheses) == 1:
+            h0 = hypotheses[0]
+            try:
+                rep, hist = self.actor_runner.run(
+                    hypothesis=h0,
+                    question=question,
+                    video_path=video_path,
+                    duration_sec=state.duration_sec,
+                    state=state,
+                    session_id=session_id,
+                    subtitles=subtitles,
+                    phase=phase,
+                )
+            except Exception as exc:
+                rep, hist = _failed_report(h0, exc), []
             reports.append(rep)
-            actor_histories[hypotheses[0].hypothesis_id] = hist
+            actor_histories[h0.hypothesis_id] = hist
         else:
             workers = min(self.max_actor_workers, len(hypotheses))
             with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -325,13 +343,16 @@ class MultiAgentCoordinator:
                         session_id=session_id,
                         subtitles=subtitles,
                         phase=phase,
-                    ): h.hypothesis_id
+                    ): h
                     for h in hypotheses
                 }
-                for fut, hid in future_map.items():
-                    rep, hist = fut.result()
+                for fut, hyp in future_map.items():
+                    try:
+                        rep, hist = fut.result()
+                    except Exception as exc:
+                        rep, hist = _failed_report(hyp, exc), []
                     reports.append(rep)
-                    actor_histories[hid] = hist
+                    actor_histories[hyp.hypothesis_id] = hist
 
         reports.sort(key=lambda r: r.hypothesis_id)
         state.add_reports(reports)

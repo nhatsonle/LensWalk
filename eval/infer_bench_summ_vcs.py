@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 
 from vcs.vcs_dispatcher import VCSDispatcher
 from vcs.vcs_utils import StopException, encode_video, strip_image_urls
+from vcs.utils import probe_video_metadata
 from vcs.data_models import SubjectRegistryState
 import vcs.prompts as prompts
 from benchmarks.benchmarks import load_benchmark
@@ -73,6 +74,34 @@ def _resolve_prompt(ref: str, **fmt_kwargs) -> str:
         except (KeyError, IndexError, ValueError):
             pass
     return prompt
+
+
+def _load_subtitles_any(subtitle_path: Optional[str]) -> Any:
+    """Load JSON or SRT subtitles into a list of dicts."""
+    if not subtitle_path or not os.path.exists(subtitle_path):
+        return None
+    if subtitle_path.lower().endswith(".json"):
+        with open(subtitle_path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    with open(subtitle_path, "r", encoding="utf-8") as f:
+        content = f.read()
+    pattern = re.compile(
+        r"(\d{2}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d{2}):(\d{2}):(\d{2})[,.](\d{3})"
+    )
+
+    def _to_sec(h: str, m: str, s: str, ms: str) -> float:
+        return int(h) * 3600 + int(m) * 60 + int(s) + int(ms) / 1000.0
+
+    rows: List[Dict[str, Any]] = []
+    for block in re.split(r"\n\n+", content.strip()):
+        match = pattern.search(block)
+        if not match:
+            continue
+        start = _to_sec(*match.groups()[:4])
+        end = _to_sec(*match.groups()[4:8])
+        text = block[match.end():].strip().replace("\n", " ")
+        rows.append({"start_time": round(start, 2), "end_time": round(end, 2), "subtitle": text})
+    return rows
 
 def main():
     parser = HfArgumentParser(ScriptArgs)
@@ -554,12 +583,17 @@ def main():
         try:
             video_path = item.get('video_path') or item.get('video_path_abs')
             duration = float(item.get('duration') or item.get('video_duration') or 0.0)
+            if duration <= 0.0 and video_path:
+                try:
+                    _, _, duration = probe_video_metadata(video_path)
+                except Exception:
+                    pass
             if args.use_subtitle:
                 result = vcs_agent.call_tool(
                     pquery,
                     video_path=video_path,
                     duration_sec=duration,
-                    subtitles = item['subtitles'],
+                    subtitles = item.get('subtitles'),
                 )
             else:
                 result = vcs_agent.call_tool(
@@ -643,17 +677,30 @@ def main():
         imgs = item.get('image_url')
         subtitle_path = item.get('subtitle_path')
         if subtitle_path is not None and args.use_subtitle == True:
-            try:
-                with open(subtitle_path, "r", encoding="utf-8") as f:
-                    item['subtitles'] = json.load(f)
-            except:
-                raise
+            item['subtitles'] = _load_subtitles_any(subtitle_path)
         if isinstance(gt, list):
             gt = gt[0]
 
+        video_path = item.get('video_path') or item.get('video_path_abs')
+        raw_dur = item.get('duration') or item.get('video_duration') or item.get('video_length')
+        try:
+            duration_val = float(raw_dur) if raw_dur not in (None, "") else 0.0
+        except Exception:
+            duration_val = 0.0
+        if duration_val <= 0.0 and video_path:
+            try:
+                _, _, duration_val = probe_video_metadata(video_path)
+            except Exception:
+                duration_val = 0.0
+        if duration_val > 0.0:
+            item['duration'] = duration_val
+            video_length_str = f"{duration_val:.2f}"
+        else:
+            video_length_str = "unknown"
+
         usr_prompt = (
             usr_prompt_format
-            .replace("VIDEO_LENGTH", str(f"{item.get('duration', ''):.2f}"))
+            .replace("VIDEO_LENGTH", video_length_str)
             .replace("QUESTION_PLACEHOLDER", question).replace('MAX_FRAMES', '50')
         )
 
@@ -713,8 +760,8 @@ def main():
             session["output_text"] = last_msg.get("content", "")
         if session["question_type"] == "open-ended":
             if session["output_text"] is not None:
-                if len(session["output_text"]) == len(session["gt"]):
-                    session["score"] = 1.0 if session["output_text"].lower() == session["gt"].lower() else 0.0
+                if str(session["output_text"]).strip().lower() == str(session["gt"]).strip().lower():
+                    session["score"] = 1.0
                 else:
                     example = {
                     "id": session["i"],

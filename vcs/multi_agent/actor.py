@@ -253,7 +253,35 @@ class ActorRunner:
                     continue
 
                 tool_name = str(parsed_call.get("name", ""))
+                allowed_lower = {t.lower() for t in allowed_tools}
+                if tool_name.lower() not in allowed_lower:
+                    hint = (
+                        "You MUST call `submit_report` now."
+                        if is_last_turn
+                        else f"Tool `{tool_name}` is not allowed here. Allowed tools: {sorted(allowed_tools)}."
+                    )
+                    chat_history.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc_id,
+                            "name": tool_name,
+                            "content": f"[Tool rejected] {hint}",
+                        }
+                    )
+                    continue
+
                 remaining_actor_budget = max(0, allocated - actor_used_frames)
+                if tool_name.lower() != "submit_report" and remaining_actor_budget <= 0:
+                    chat_history.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc_id,
+                            "name": tool_name,
+                            "content": "[Budget exhausted] 0 frames remaining. Call `submit_report` now.",
+                        }
+                    )
+                    continue
+
                 t0 = time.time()
                 err_msg: Optional[str] = None
                 frames_used = 0
@@ -272,7 +300,7 @@ class ActorRunner:
                         subtitles=subtitles,
                         duration_sec=duration_sec,
                         allowed_interval=(h_start, h_end),
-                        max_budget_cap=max(1, remaining_actor_budget) if remaining_actor_budget > 0 else 1,
+                        max_budget_cap=remaining_actor_budget if tool_name.lower() != "submit_report" else None,
                     )
                     obs_text, payload = _extract_payload_and_text(raw_res)
                 except ReportSubmittedException as submitted:

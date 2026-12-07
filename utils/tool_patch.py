@@ -29,18 +29,38 @@ def _safe_literal_eval(text: str) -> Any:
 
 def _extract_answer(text: str) -> Optional[str]:
     if not isinstance(text, str):
-        text = "None"
-    m = re.search(r"<answer>(.*?)</answer>", text, flags=re.DOTALL)
+        return None
+    stripped = text.strip()
+    if not stripped:
+        return None
+
+    m = re.search(r"<answer>(.*?)</answer>", stripped, flags=re.DOTALL)
     if m:
-        inner = re.search(r"\b([A-Z])\b", m.group(1))
+        inner = re.search(r"\b([A-Za-z])\b", m.group(1))
         if inner:
-            return inner.group(1)
-    boxed = re.search(r"\\?\s*boxed\s*\{\s*([A-Z])\s*\}", text, flags=re.IGNORECASE)
+            return inner.group(1).upper()
+
+    boxed = re.search(r"\\?\s*boxed\s*\{\s*([A-Za-z])\s*\}", stripped, flags=re.IGNORECASE)
     if boxed:
         return boxed.group(1).upper()
-    global_first = re.search(r"[A-Z]", text)
-    if global_first:
-        return global_first.group(0)
+
+    if re.fullmatch(r"[A-Za-z]", stripped):
+        return stripped.upper()
+
+    leading = re.match(r"^\s*\(?\s*([A-Z])\s*\)?(?:\s*[\.\:\)\-]|\s*$)", stripped)
+    if leading:
+        return leading.group(1)
+
+    cue = re.search(
+        r"(?i:final\s+answer|correct\s+answer|the\s+answer|answer|option|choice)\s*(?i:is|:)?\s*(?:\*\*)?\(?\b([A-Z])\b\)?",
+        stripped,
+    )
+    if cue:
+        return cue.group(1)
+
+    standalone = re.search(r"\b([A-H])\b", stripped)
+    if standalone:
+        return standalone.group(1)
 
     return None
 

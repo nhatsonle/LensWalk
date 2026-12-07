@@ -212,11 +212,11 @@ class VCSDispatcher(ToolDispatcher):
         if ctx.prompt_time_range is not None:
             args["prompt_time_range"] = float(ctx.prompt_time_range)
 
-        if name == "segment_probe":
+        if name in {"segment_probe", "segment_observer", "dynamic_focus"}:
             args = self._normalize_single(args, ctx)
-        elif name == "stitched_probe":
+        elif name in {"stitched_probe", "stitched_observer"}:
             args = self._normalize_stitched(args, ctx)
-        elif name == "partitioned_parallel":
+        elif name in {"partitioned_parallel", "scan_observer"}:
             args = self._normalize_scan(args, ctx)
         else:
             # Other tools: still clip any common interval keys if present
@@ -418,14 +418,16 @@ class VCSDispatcher(ToolDispatcher):
 
         segs: List[Dict[str, Any]] = []
         for seg in args["segments"]:
-            if not isinstance(seg, dict) or "interval" not in seg:
-                # skip malformed entries
+            if not isinstance(seg, dict):
                 continue
-            ci = self._clip_interval(seg["interval"], ctx)
-            if ci is None:
-                continue  # drop empty/out-of-range pieces
-            # carry optional fps as-is; do not assign defaults here
-            segs.append({**seg, "interval": ci})
+            if "interval" in seg and isinstance(seg["interval"], dict):
+                ci = self._clip_interval(seg["interval"], ctx)
+                if ci is not None:
+                    segs.append({**seg, "interval": ci})
+            elif "start_sec" in seg and "end_sec" in seg:
+                ci = self._clip_interval(seg, ctx)
+                if ci is not None:
+                    segs.append({**seg, **ci})
         if not segs:
             raise ValueError("no valid segments remain after clipping")
 

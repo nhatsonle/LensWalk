@@ -378,7 +378,7 @@ def extract_and_resize_frames(
     prompt_time_range: Optional[float] = None
 ) -> Tuple[Any, Budget]:
     """Sample and resize frames for segment, stitched, or scan observers."""
-    video_fps, _, _ = probe_video_metadata(video_path)
+    video_fps, total_frames, _ = probe_video_metadata(video_path)
 
     pieces: List[Tuple[float, float, float]]
     if global_interval is not None and base_fps is not None:
@@ -480,6 +480,63 @@ def extract_and_resize_frames(
 
     if keep_segment:
         indices_per_piece = _generate_indices_per_piece(pieces, video_fps)
+        if total_frames > 0:
+            indices_per_piece = [
+                sorted(set(min(max(0, idx), total_frames - 1) for idx in group))
+                for group in indices_per_piece
+            ]
+        if max_total_frames is not None and max_total_frames > 0:
+            total_cnt = sum(len(g) for g in indices_per_piece)
+            if total_cnt > max_total_frames:
+                non_empty = [i for i, g in enumerate(indices_per_piece) if g]
+                if max_total_frames >= len(non_empty):
+                    caps = {i: 1 for i in non_empty}
+                    remaining = max_total_frames - len(non_empty)
+                    if remaining > 0:
+                        excess = {i: len(indices_per_piece[i]) - 1 for i in non_empty}
+                        total_excess = sum(excess.values())
+                        if total_excess > 0:
+                            allocs = {
+                                i: int(math.floor(remaining * excess[i] / total_excess))
+                                for i in non_empty
+                            }
+                            for i in non_empty:
+                                caps[i] += min(excess[i], allocs[i])
+                            leftover = max_total_frames - sum(caps.values())
+                            if leftover > 0:
+                                order = sorted(
+                                    non_empty,
+                                    key=lambda i: (remaining * excess[i] / total_excess) - allocs[i],
+                                    reverse=True,
+                                )
+                                for i in order:
+                                    if leftover <= 0:
+                                        break
+                                    if caps[i] < len(indices_per_piece[i]):
+                                        caps[i] += 1
+                                        leftover -= 1
+                else:
+                    sel_groups = np.linspace(0, len(non_empty) - 1, max_total_frames, dtype=int)
+                    keep_set = {non_empty[j] for j in sel_groups}
+                    caps = {i: (1 if i in keep_set else 0) for i in non_empty}
+
+                capped_per_piece: List[List[int]] = []
+                for idx_g, g in enumerate(indices_per_piece):
+                    if not g:
+                        capped_per_piece.append([])
+                        continue
+                    cap = caps.get(idx_g, 0)
+                    if cap <= 0:
+                        capped_per_piece.append([])
+                    elif len(g) <= cap:
+                        capped_per_piece.append(g)
+                    elif cap == 1:
+                        capped_per_piece.append([g[len(g) // 2]])
+                    else:
+                        sel = np.linspace(0, len(g) - 1, cap, dtype=int)
+                        capped_per_piece.append([g[j] for j in sel])
+                indices_per_piece = capped_per_piece
+
         frames_grouped = _multithread_read_grouped(
             video_path=video_path,
             indices_per_piece=indices_per_piece,
@@ -516,6 +573,14 @@ def extract_and_resize_frames(
 
     else:
         sorted_indices = _generate_indices_for_pieces(pieces, video_fps)
+        if total_frames > 0:
+            sorted_indices = sorted(set(min(max(0, idx), total_frames - 1) for idx in sorted_indices))
+        if max_total_frames is not None and max_total_frames > 0 and len(sorted_indices) > max_total_frames:
+            if max_total_frames == 1:
+                sorted_indices = [sorted_indices[len(sorted_indices) // 2]]
+            else:
+                sel = np.linspace(0, len(sorted_indices) - 1, max_total_frames, dtype=int)
+                sorted_indices = [sorted_indices[i] for i in sel]
         frames = _multithread_read_and_resize(
             video_path=video_path,
             sorted_indices=sorted_indices,

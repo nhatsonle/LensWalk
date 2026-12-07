@@ -108,6 +108,19 @@ def call_chat_with_retry(
             ):
                 kwargs.pop("response_format", None)
                 continue
+            if "extra_body" in kwargs and any(
+                tok in msg
+                for tok in (
+                    "enable_thinking",
+                    "extra_body",
+                    "extra_forbidden",
+                    "unrecognized",
+                    "unknown field",
+                    "additional properties",
+                )
+            ):
+                kwargs.pop("extra_body", None)
+                continue
             is_transient = any(tok in msg for tok in _TRANSIENT_MARKERS) or "openai" in type(exc).__name__.lower()
             if not is_transient or attempt == max_retries - 1:
                 raise

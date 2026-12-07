@@ -148,15 +148,23 @@ def main(argv: Optional[List[str]] = None) -> Dict[str, Any]:
 
     label = _safe_path_label(args.bench_name or args.video_path)
     model_short = args.model_name_or_path.split("/")[-1]
-    run_name = f"run_multi_agent/{label}_{model_short}_B{args.total_frame_budget}_{RUN_START_TIME}"
-    if args.custom_name:
-        run_name += f"_{args.custom_name}"
-    save_dir = Path(args.output_dir) / run_name
-    save_dir.mkdir(parents=True, exist_ok=True)
+    if args.resume and args.resume_log_path:
+        save_dir = Path(args.resume_log_path)
+        save_dir.mkdir(parents=True, exist_ok=True)
+        settings_path = save_dir / "run_settings.json"
+        if settings_path.exists():
+            settings_path = save_dir / f"run_settings_resume_{RUN_START_TIME}.json"
+    else:
+        run_name = f"run_multi_agent/{label}_{model_short}_B{args.total_frame_budget}_{RUN_START_TIME}"
+        if args.custom_name:
+            run_name += f"_{args.custom_name}"
+        save_dir = Path(args.output_dir) / run_name
+        save_dir.mkdir(parents=True, exist_ok=True)
+        settings_path = save_dir / "run_settings.json"
 
     conversations_file = save_dir / "all_conversations.jsonl"
     tool_calls_file = save_dir / "all_tool_calls.jsonl"
-    (save_dir / "run_settings.json").write_text(
+    settings_path.write_text(
         json.dumps({"start_time": RUN_START_TIME, "args": vars(args)}, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
@@ -207,19 +215,18 @@ def main(argv: Optional[List[str]] = None) -> Dict[str, Any]:
         subtitle_root=args.subtitle_root or None,
         shuffle=False,
     )
-    completed: set[int] = set()
-    prior_records: List[Dict[str, Any]] = []
-    if args.resume and args.resume_log_path:
-        prev_conv = Path(args.resume_log_path) / "all_conversations.jsonl"
-        if prev_conv.exists():
-            with prev_conv.open("r", encoding="utf-8") as f:
-                for line in f:
-                    try:
-                        rec = json.loads(line)
-                        completed.add(int(rec["index"]))
-                        prior_records.append(rec)
-                    except Exception:
-                        pass
+    prior_by_idx: Dict[int, Dict[str, Any]] = {}
+    if args.resume and args.resume_log_path and conversations_file.exists():
+        with conversations_file.open("r", encoding="utf-8") as f:
+            for line in f:
+                try:
+                    rec = json.loads(line)
+                    prior_by_idx[int(rec["index"])] = rec
+                except Exception:
+                    pass
+    completed: set[int] = {
+        idx for idx, rec in prior_by_idx.items() if not rec.get("error")
+    }
 
     pending = [
         (idx, item)
@@ -230,7 +237,7 @@ def main(argv: Optional[List[str]] = None) -> Dict[str, Any]:
     ]
 
     write_lock = Lock()
-    all_records = list(prior_records)
+    all_records_by_idx: Dict[int, Dict[str, Any]] = dict(prior_by_idx)
 
     def _run_item(idx: int, item: Dict[str, Any]) -> Dict[str, Any]:
         video_path = item.get("video_path") or item.get("video_path_abs")
@@ -241,84 +248,122 @@ def main(argv: Optional[List[str]] = None) -> Dict[str, Any]:
             gt = gt[0]
         q_type = item.get("question_type") or args.question_type
 
-        subtitles = None
-        if args.use_subtitle and item.get("subtitle_path"):
-            subtitles = _load_subtitles_any(item["subtitle_path"])
-
         t0 = time.time()
-        out = coordinator.run(
-            question=question,
-            video_path=video_path,
-            duration_sec=duration,
-            subtitles=subtitles,
-            session_id=item.get("id", idx),
-            force_overview=args.force_overview,
-        )
-        elapsed = time.time() - t0
-        pred = out["final_answer"]
+        tool_logs_to_write: List[Dict[str, Any]] = []
+        try:
+            subtitles = None
+            if args.use_subtitle and item.get("subtitle_path"):
+                subtitles = _load_subtitles_any(item["subtitle_path"])
 
-        score = 0.0
-        if gt is not None:
-            if q_type == "open-ended":
-                if pred and str(pred).strip().lower() == str(gt).strip().lower():
-                    score = 1.0
+            out = coordinator.run(
+                question=question,
+                video_path=video_path,
+                duration_sec=duration,
+                subtitles=subtitles,
+                session_id=item.get("id", idx),
+                force_overview=args.force_overview,
+            )
+            elapsed = time.time() - t0
+            pred = out["final_answer"]
+
+            score = 0.0
+            if gt is not None:
+                if q_type == "open-ended":
+                    if pred and str(pred).strip().lower() == str(gt).strip().lower():
+                        score = 1.0
+                    else:
+                        ok, _, _ = eval_open_ended(
+                            {"id": idx, "question": question, "answer": gt, "response": pred},
+                            llm_client,
+                            model=args.model_name_or_path,
+                        )
+                        score = 1.0 if ok else 0.0
                 else:
-                    ok, _, _ = eval_open_ended(
-                        {"id": idx, "question": question, "answer": gt, "response": pred},
-                        llm_client,
-                        model=args.model_name_or_path,
-                    )
-                    score = 1.0 if ok else 0.0
-            else:
-                score = ToolDispatcher.compute_score(pred, str(gt))
+                    score = ToolDispatcher.compute_score(pred, str(gt))
 
-        rec = {
-            "index": idx,
-            "id": item.get("id", idx),
-            "question": question,
-            "golden_answer": gt,
-            "answer": pred,
-            "score": score,
-            "budget": out["budget"],
-            "replan_count": out["replan_count"],
-            "has_stitched_verified": out["has_stitched_verified"],
-            "overview_skipped_reason": out["overview_skipped_reason"],
-            "plan": out["plan"],
-            "actor_reports": out["actor_reports"],
-            "decision_trace": out["decision_trace"],
-            "stitched_observation": out["stitched_observation"],
-            "actor_histories": _strip_actor_histories(out["actor_histories"]),
-            "subject_registry": out["subject_registry"],
-            "elapsed_sec": round(elapsed, 2),
-        }
+            rec = {
+                "index": idx,
+                "id": item.get("id", idx),
+                "question": question,
+                "golden_answer": gt,
+                "answer": pred,
+                "score": score,
+                "budget": out["budget"],
+                "replan_count": out["replan_count"],
+                "has_stitched_verified": out["has_stitched_verified"],
+                "overview_skipped_reason": out["overview_skipped_reason"],
+                "plan": out["plan"],
+                "actor_reports": out["actor_reports"],
+                "decision_trace": out["decision_trace"],
+                "stitched_observation": out["stitched_observation"],
+                "actor_histories": _strip_actor_histories(out["actor_histories"]),
+                "subject_registry": out["subject_registry"],
+                "elapsed_sec": round(elapsed, 2),
+            }
+            tool_logs_to_write = list(out.get("tool_call_logs") or [])
+        except Exception as exc:
+            elapsed = time.time() - t0
+            err_str = str(exc) or repr(exc)
+            print(f"[idx {idx}] ERROR: {err_str}", flush=True)
+            rec = {
+                "index": idx,
+                "id": item.get("id", idx),
+                "question": question,
+                "golden_answer": gt,
+                "answer": "",
+                "score": 0.0,
+                "error": err_str,
+                "budget": {
+                    "total_frame_budget": args.total_frame_budget,
+                    "overview_frames": 0,
+                    "actor_frames": 0,
+                    "verify_frames": 0,
+                    "fallback_frames": 0,
+                    "total_frames_used": 0,
+                    "remaining_budget": args.total_frame_budget,
+                },
+                "replan_count": 0,
+                "has_stitched_verified": False,
+                "overview_skipped_reason": None,
+                "plan": None,
+                "actor_reports": [],
+                "decision_trace": [],
+                "stitched_observation": None,
+                "actor_histories": {},
+                "subject_registry": {},
+                "elapsed_sec": round(elapsed, 2),
+            }
 
         with write_lock:
             with conversations_file.open("a", encoding="utf-8") as cf:
                 cf.write(json.dumps(rec, ensure_ascii=False) + "\n")
-            with tool_calls_file.open("a", encoding="utf-8") as tf:
-                for row in out["tool_call_logs"]:
-                    tf.write(json.dumps(row, ensure_ascii=False) + "\n")
+            if tool_logs_to_write:
+                with tool_calls_file.open("a", encoding="utf-8") as tf:
+                    for row in tool_logs_to_write:
+                        tf.write(json.dumps(row, ensure_ascii=False) + "\n")
         return rec
 
     if args.workers <= 1 or len(pending) <= 1:
         for idx, item in pending:
             rec = _run_item(idx, item)
-            all_records.append(rec)
+            all_records_by_idx[int(rec["index"])] = rec
             print(f"[idx {idx}] score={rec['score']} frames={rec['budget']['total_frames_used']} ans={rec['answer']}")
     else:
         with ThreadPoolExecutor(max_workers=args.workers) as pool:
             futs = [pool.submit(_run_item, idx, item) for idx, item in pending]
             for fut in as_completed(futs):
                 rec = fut.result()
-                all_records.append(rec)
+                all_records_by_idx[int(rec["index"])] = rec
                 print(
                     f"[idx {rec['index']}] score={rec['score']} "
                     f"frames={rec['budget']['total_frames_used']} ans={rec['answer']}"
                 )
 
+    all_records = [all_records_by_idx[k] for k in sorted(all_records_by_idx.keys())]
     n = len(all_records)
     summary = {
         "total_items": n,
+        "error_items": sum(1 for r in all_records if r.get("error")),
         "accuracy": (sum(r.get("score", 0.0) for r in all_records) / n) if n else 0.0,
         "avg_total_frames": (sum(r["budget"]["total_frames_used"] for r in all_records) / n) if n else 0.0,
         "avg_overview_frames": (sum(r["budget"]["overview_frames"] for r in all_records) / n) if n else 0.0,

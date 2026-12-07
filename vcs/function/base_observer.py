@@ -414,8 +414,8 @@ class BaseVideoObserver(ToolBase):
                 if self._is_transient_error(e) and retry:
                     num_retries += 1
                     if num_retries > max_retries:
-                        print("Max retries reached. Exiting.")
-                        return None
+                        print("Max retries reached. Raising last error.", flush=True)
+                        raise
                     delay *= exponential_base * (1 + (random.random() if jitter else 0.0))
                     delay = min(20, delay)
                     reset_m = re.search(r"reset after\s+(\d+(?:\.\d+)?)\s*s", str(e), re.IGNORECASE)
@@ -447,9 +447,26 @@ class BaseVideoObserver(ToolBase):
         if len(parts) == 2 and parts[1] in {"minimal", "low", "medium", "high"}: 
             kwargs.update(model=parts[0], reasoning_effort=parts[1])
 
-        if 'qwen' in model_name:
+        if "qwen" in str(model_name).lower():
             kwargs["extra_body"] = {"enable_thinking": False}
-        return client.chat.completions.create(**kwargs)
+        try:
+            return client.chat.completions.create(**kwargs)
+        except Exception as exc:
+            msg = str(exc).lower()
+            if "extra_body" in kwargs and any(
+                tok in msg
+                for tok in (
+                    "enable_thinking",
+                    "extra_body",
+                    "extra_forbidden",
+                    "unrecognized",
+                    "unknown field",
+                    "additional properties",
+                )
+            ):
+                kwargs.pop("extra_body", None)
+                return client.chat.completions.create(**kwargs)
+            raise
 
     def _extract_text_from_response(self, resp) -> str:
         """Extract assistant text from a Chat Completions response."""
