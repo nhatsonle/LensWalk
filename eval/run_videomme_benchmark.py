@@ -152,6 +152,12 @@ class RemoteRangeFile(io.RawIOBase):
                 delay *= 2.0
         raise RuntimeError(f"Range read failed at [{self.pos}-{end}] for {self.url}: {last_exc}") from last_exc
 
+    def readinto(self, b) -> int:
+        data = self.read(len(b))
+        n = len(data)
+        b[:n] = data
+        return n
+
 
 def load_videomme_rows(
     *,
@@ -466,10 +472,10 @@ def download_videos(
                                 _extract_member_atomic(zf, member, dest)
                                 ok_vids.append(vid)
                             except Exception as exc:
-                                print(f"[Stream ERROR] {vid}.mp4 from {chunk_name}: {exc}", flush=True)
+                                print(f"[Stream ERROR] {vid}.mp4 from {chunk_name}: {type(exc).__name__}: {exc}", flush=True)
                                 bad_vids.append(vid)
                 except Exception as exc:
-                    print(f"[Stream ERROR] Failed opening {chunk_name}: {exc}", flush=True)
+                    print(f"[Stream ERROR] Failed opening {chunk_name}: {type(exc).__name__}: {exc}", flush=True)
                     bad_vids.extend(vid for vid, _ in items if vid not in ok_vids)
                 return ok_vids, bad_vids
 

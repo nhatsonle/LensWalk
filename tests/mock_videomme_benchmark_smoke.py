@@ -1,11 +1,13 @@
 """Offline smoke tests for ``eval/run_videomme_benchmark.py``."""
 from __future__ import annotations
 
+import io
 import json
 import shutil
 import subprocess
 import sys
 import tempfile
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -15,6 +17,7 @@ if str(ROOT) not in sys.path:
 from benchmarks.benchmarks import load_benchmark  # noqa: E402
 from eval.run_videomme_benchmark import (  # noqa: E402
     ALL_TASK_TYPES,
+    RemoteRangeFile,
     compare_runs,
     export_lenswalk_jsonl,
     generate_report,
@@ -245,6 +248,38 @@ def main() -> None:
         )
         assert proc.returncode == 0, f"CLI help failed for {args}: {proc.stderr}"
     print("[PASS] 4. CLI --help verified for root and prepare/run/report/all subcommands")
+
+    # 5. Verify RemoteRangeFile works inside io.BufferedReader + zipfile.ZipFile (readinto regression)
+    zip_buf = io.BytesIO()
+    sample_payload = b"synthetic-mp4-stream-payload" * 128
+    with zipfile.ZipFile(zip_buf, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("data/sample_vid.mp4", sample_payload)
+    raw_zip = zip_buf.getvalue()
+
+    class _InMemoryRangeFile(RemoteRangeFile):
+        def __init__(self, payload: bytes) -> None:
+            io.RawIOBase.__init__(self)
+            self._payload = payload
+            self.size = len(payload)
+            self.pos = 0
+
+        def read(self, size: int = -1) -> bytes:
+            if self.pos >= self.size:
+                return b""
+            if size is None or size < 0:
+                chunk = self._payload[self.pos :]
+            elif size == 0:
+                return b""
+            else:
+                chunk = self._payload[self.pos : self.pos + size]
+            self.pos += len(chunk)
+            return chunk
+
+    buffered = io.BufferedReader(_InMemoryRangeFile(raw_zip), buffer_size=1024)
+    with zipfile.ZipFile(buffered) as zf:
+        extracted = zf.read("data/sample_vid.mp4")
+    assert extracted == sample_payload, "Extracted payload mismatch via BufferedReader(RemoteRangeFile)"
+    print("[PASS] 5. RemoteRangeFile.readinto() works inside io.BufferedReader + zipfile.ZipFile")
 
 
 if __name__ == "__main__":
