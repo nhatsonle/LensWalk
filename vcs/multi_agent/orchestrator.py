@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 import json
+import os
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor
+from threading import Lock
 from typing import Any, Dict, List, Optional, Tuple
 
 from ..data_models import (
@@ -30,6 +33,32 @@ from .state import (
     format_intervals,
     has_explicit_timestamp,
 )
+
+
+_DIRECT_ANSWER_ALLOWED_QUERY_TYPES = {
+    "summarization",
+    "global_theme",
+    "overview",
+    "topic",
+    "theme",
+    "synopsis",
+}
+
+
+def _detect_mcq_options(question: str) -> List[str]:
+    """Return sorted MCQ option letters (e.g. ['A', 'B', 'C', 'D']) if the prompt is MCQ."""
+    if not question:
+        return []
+    letters: List[str] = []
+    for match in re.finditer(r"(?:^|[\n\s,])\(?([A-E])\)?[.):]\s+\S", question):
+        ch = match.group(1).upper()
+        if ch not in letters:
+            letters.append(ch)
+    if len(letters) >= 2:
+        return sorted(letters)
+    if "Options:" in question:
+        return ["A", "B", "C", "D"]
+    return []
 
 
 def _format_subtitles_for_planner(subtitles: Any, max_chars: int = 8000) -> str:
@@ -150,6 +179,8 @@ class MultiAgentCoordinator:
         self.conditional_overview = bool(conditional_overview)
         self.max_actor_workers = max(1, int(max_actor_workers))
         self.verbose = bool(verbose)
+        self._overview_cache: Dict[Tuple[str, int], Tuple[str, int]] = {}
+        self._overview_cache_lock = Lock()
 
         self.actor_runner = ActorRunner(
             dispatcher=self.dispatcher,
@@ -175,6 +206,31 @@ class MultiAgentCoordinator:
         if state.remaining_budget < self.overview_frames + self.min_actor_frames:
             return "Overview skipped to preserve frame budget for focused inspection.", "insufficient_budget"
 
+        cache_key = (os.path.abspath(video_path), int(self.overview_frames))
+        with self._overview_cache_lock:
+            cached = self._overview_cache.get(cache_key)
+        if cached is not None:
+            cached_text, cached_frames = cached
+            state.record_usage(
+                phase="overview",
+                frames=cached_frames,
+                coverage=[],
+                mark_covered=False,
+                log_entry={
+                    "session_id": session_id,
+                    "phase": "overview",
+                    "hypothesis_id": None,
+                    "tool_name": "overview_observer",
+                    "tool_args": {"num_frames": self.overview_frames, "cached": True},
+                    "frames_used": cached_frames,
+                    "duration": 0.0,
+                    "error": None,
+                    "cached": True,
+                },
+            )
+            state.log(f"[Phase 0: Overview] Cache hit ({cached_frames} frames reused)")
+            return cached_text, None
+
         t0 = time.time()
         err_msg: Optional[str] = None
         frames_used = 0
@@ -194,6 +250,10 @@ class MultiAgentCoordinator:
             err_msg = str(exc) or repr(exc)
             overview_text = f"Overview failed: {err_msg}"
             state.log(f"[Phase 0: Overview] ERROR: {err_msg}")
+
+        if err_msg is None and frames_used > 0:
+            with self._overview_cache_lock:
+                self._overview_cache[cache_key] = (overview_text, frames_used)
 
         t1 = time.time()
         # Coarse whole-video overview does NOT mark segments as covered for fallback.
@@ -294,7 +354,9 @@ class MultiAgentCoordinator:
         if raw_route == "DIRECT_ANSWER":
             has_visual_or_text_context = (overview_skipped_reason is None) or bool(subtitles)
             direct_answer_str = str(direct_answer_raw).strip() if direct_answer_raw is not None else ""
-            if has_visual_or_text_context and direct_answer_str:
+            qt_norm = query_type.strip().lower()
+            query_type_allowed = qt_norm in _DIRECT_ANSWER_ALLOWED_QUERY_TYPES
+            if has_visual_or_text_context and direct_answer_str and query_type_allowed:
                 plan = OrchestratorPlan(
                     route="DIRECT_ANSWER",
                     query_type=query_type,
@@ -307,14 +369,21 @@ class MultiAgentCoordinator:
             state.log(
                 "[Phase 1: Guardrail] Rejected DIRECT_ANSWER "
                 f"(overview_skipped_reason={overview_skipped_reason}, has_subtitles={bool(subtitles)}, "
-                f"empty_answer={not direct_answer_str}); downgrading."
+                f"empty_answer={not direct_answer_str}, query_type={query_type!r}); downgrading."
             )
-            if not hypotheses and state.remaining_budget >= self.min_actor_frames and has_scan_tool and state.remaining_budget >= 4:
+            prefer_global_scan = qt_norm not in {"local_event", "comparison"}
+            if (
+                not hypotheses
+                and prefer_global_scan
+                and state.remaining_budget >= self.min_actor_frames
+                and has_scan_tool
+                and state.remaining_budget >= 4
+            ):
                 plan = OrchestratorPlan(
                     route="GLOBAL_SCAN",
                     query_type=query_type,
                     reasoning=(
-                        f"{reasoning} [Guardrail downgraded DIRECT_ANSWER to GLOBAL_SCAN due to insufficient grounding.]"
+                        f"{reasoning} [Guardrail downgraded DIRECT_ANSWER to GLOBAL_SCAN due to insufficient grounding or disallowed query_type.]"
                     ).strip(),
                     hypotheses=[],
                     global_scan_query=str(global_scan_query_raw or question),
@@ -944,8 +1013,14 @@ class MultiAgentCoordinator:
                 final_answer = candidates[0] if candidates else decision.reasoning
                 break
 
+        raw_final = (final_answer or "").strip()
+        coerced_answer = self._coerce_mcq_answer(
+            question=question,
+            raw_answer=raw_final,
+            reasoning=(decision_trace[-1].get("reasoning", "") if decision_trace else ""),
+        )
         return {
-            "final_answer": final_answer or "",
+            "final_answer": coerced_answer,
             "route": plan.route,
             "query_type": plan.query_type,
             "overview_skipped_reason": overview_skip_reason,
@@ -964,3 +1039,61 @@ class MultiAgentCoordinator:
             "subject_registry": state.subject_registry.subject_registry,
             "tool_call_logs": state.tool_call_logs,
         }
+
+    def _coerce_mcq_answer(
+        self,
+        *,
+        question: str,
+        raw_answer: str,
+        reasoning: str = "",
+    ) -> str:
+        """Ensure multiple-choice questions always yield a single valid option letter."""
+        opts = _detect_mcq_options(question)
+        cleaned = (raw_answer or "").strip()
+        if not opts:
+            return cleaned
+
+        allowed = set(opts)
+        # 1. Direct single letter or prefix like "A", "(B)", "C. ...", "D: ..."
+        m_direct = re.match(r"^\(?([A-E])\)?(?:\s*$|[.):]\s+)", cleaned, flags=re.IGNORECASE)
+        if m_direct and m_direct.group(1).upper() in allowed:
+            return m_direct.group(1).upper()
+
+        # 2. Explicit JSON field or phrase in raw_answer or reasoning
+        for text in (cleaned, reasoning or ""):
+            m_json = re.search(r'"final_answer"\s*:\s*"\(?([A-E])\)?', text, flags=re.IGNORECASE)
+            if m_json and m_json.group(1).upper() in allowed:
+                return m_json.group(1).upper()
+            m_phrase = re.search(
+                r"(?:option|answer(?:\s+is)?|select|choose|pick)\s*[:\-]?\s*\(?([A-E])\b",
+                text,
+                flags=re.IGNORECASE,
+            )
+            if m_phrase and m_phrase.group(1).upper() in allowed:
+                return m_phrase.group(1).upper()
+
+        # 3. Compact LLM tie-breaker call when model refused ("None of the above") or truncated
+        opts_str = ", ".join(opts)
+        context_snippet = (cleaned if cleaned and cleaned != reasoning else "") or reasoning
+        prompt = (
+            f"Question:\n{question}\n\n"
+            f"Previous analysis:\n{str(context_snippet)[:1200]}\n\n"
+            f"Choose ONLY ONE letter from [{opts_str}] that best answers the question. "
+            "Never reply with 'None of the above' or explanations. Reply with a single letter only."
+        )
+        try:
+            resp = call_chat_with_retry(
+                self.llm_client,
+                model=self.orchestrator_model,
+                messages=[{"role": "user", "content": prompt}],
+                max_tokens=16,
+                max_retries=2,
+            )
+            reply = (getattr(resp.choices[0].message, "content", "") or "").strip()
+            for ch in re.findall(r"\b([A-E])\b", reply.upper()):
+                if ch in allowed:
+                    return ch
+        except Exception:
+            pass
+
+        return opts[0]

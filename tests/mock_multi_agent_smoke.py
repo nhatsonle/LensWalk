@@ -65,6 +65,7 @@ class ScenarioFakeCompletions:
         self.scenario = scenario
         self.actor_turn_counts: dict[str, int] = {}
         self.synth_calls = 0
+        self.overview_calls = 0
 
     def create(self, **kwargs):
         messages = kwargs.get("messages") or []
@@ -73,7 +74,13 @@ class ScenarioFakeCompletions:
 
         # 1. Visual tool observer calls (no tools argument passed)
         if not tools:
+            if "Choose ONLY ONE letter from" in joined:
+                return SimpleNamespace(
+                    choices=[SimpleNamespace(message=_CompatMessage(content="B"))]
+                )
+
             if "2x4 grid images" in joined:
+                self.overview_calls += 1
                 return SimpleNamespace(
                     choices=[
                         SimpleNamespace(
@@ -111,6 +118,12 @@ class ScenarioFakeCompletions:
                         "final_answer": None,
                         "fallback_intervals": [{"start_sec": 10.0, "end_sec": 20.0}],
                         "fallback_query": "Inspect middle segment for the answer.",
+                    }
+                elif self.scenario == "mcq_coercion":
+                    payload = {
+                        "action": "FINISH",
+                        "final_answer": "None of the above",
+                        "reasoning": "The evidence is ambiguous so none of the options are directly confirmed.",
                     }
                 else:
                     payload = {
@@ -150,6 +163,14 @@ class ScenarioFakeCompletions:
                         "route": "DIRECT_ANSWER",
                         "query_type": "summarization",
                         "reasoning": "High-level summarization question answered directly from overview.",
+                        "direct_answer": "A",
+                        "hypotheses": [],
+                    }
+                elif self.scenario == "direct_answer_local_event":
+                    plan = {
+                        "route": "DIRECT_ANSWER",
+                        "query_type": "local_event",
+                        "reasoning": "Model tried to shortcut a local event from overview.",
                         "direct_answer": "A",
                         "hypotheses": [],
                     }
@@ -378,6 +399,52 @@ def main() -> None:
     assert out6["route"] != "DIRECT_ANSWER", out6
     assert out6["budget"]["global_scan_frames"] + out6["budget"]["actor_frames"] > 0, out6["budget"]
     print("[PASS] Case 6 (Guardrail rejects ungrounded DIRECT_ANSWER -> fallback to visual scan)")
+
+    # Case 7: Overview caching across multiple questions on the same video
+    fake_client_cache = ScenarioFakeClient("direct_answer")
+    import vcs.function.base_observer as base_observer
+
+    class _CacheFakeOpenAI:
+        def __init__(self, *args, **kwargs):
+            self.chat = fake_client_cache.chat
+
+    base_observer.OpenAI = _CacheFakeOpenAI
+    dispatcher_cache = VCSDispatcher(agent_tool_call="return", strict_call=True, subject_registry=False)
+    dispatcher_cache.load_config(str(ROOT / "tool_configs" / "vcs_multi_agent.yaml"))
+    coord_cache = MultiAgentCoordinator(
+        dispatcher=dispatcher_cache,
+        llm_client=fake_client_cache,
+        orchestrator_model="mock-orchestrator",
+        actor_model="mock-actor",
+        total_frame_budget=160,
+        overview_frames=16,
+        verify_reserve_frames=24,
+        max_actor_turns=3,
+        max_replans=1,
+        conditional_overview=True,
+    )
+    _ = coord_cache.run(question="Q1?\n(A) Blue\n(B) Red", video_path=str(VIDEO_PATH), duration_sec=30.0, session_id="c1")
+    out_c2 = coord_cache.run(question="Q2?\n(A) Blue\n(B) Red", video_path=str(VIDEO_PATH), duration_sec=30.0, session_id="c2")
+    assert fake_client_cache.chat.completions.overview_calls == 1, fake_client_cache.chat.completions.overview_calls
+    assert out_c2["tool_call_logs"][0].get("cached") is True, out_c2["tool_call_logs"]
+    print("[PASS] Case 7 (Overview caching reuses summary across same-video questions)")
+
+    # Case 8: Strict DIRECT_ANSWER guardrail rejects local_event shortcut
+    out8 = _run_scenario(
+        "direct_answer_local_event",
+        "What happens right after the beep?\n(A) Door opens\n(B) Lights off",
+    )
+    assert out8["route"] != "DIRECT_ANSWER", out8
+    assert out8["budget"]["global_scan_frames"] + out8["budget"]["actor_frames"] > 0, out8["budget"]
+    print("[PASS] Case 8 (Strict guardrail rejects DIRECT_ANSWER for query_type='local_event')")
+
+    # Case 9: MCQ coercion converts refusal ('None of the above') into a valid option letter
+    out9 = _run_scenario(
+        "mcq_coercion",
+        "Which option is correct?\nOptions: A. First, B. Second, C. Third, D. Fourth",
+    )
+    assert out9["final_answer"] == "B", out9
+    print("[PASS] Case 9 (MCQ coercion converts non-letter refusal into single option letter)")
 
     # Verify CLI runner end-to-end import + single-video invocation with monkeypatched build_llm_client
     import eval.infer_bench_multi_agent as runner_mod

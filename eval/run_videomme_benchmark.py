@@ -746,6 +746,8 @@ def run_single_mode(args: argparse.Namespace, which: str) -> Path:
             str(bool(args.subject_registry)),
             "--tool_call_strict_schema",
             str(bool(args.tool_call_strict_schema)),
+            "--batch_size",
+            str(max(1, int(args.workers))),
             "--workers",
             str(args.workers),
             "--max_actor_workers",
@@ -803,6 +805,8 @@ def run_single_mode(args: argparse.Namespace, which: str) -> Path:
             str(bool(args.subject_registry)),
             "--tool_call_strict_schema",
             str(bool(args.tool_call_strict_schema)),
+            "--batch_size",
+            str(max(1, int(args.workers))),
             "--workers",
             str(args.workers),
             "--data_start",
@@ -819,11 +823,14 @@ def run_single_mode(args: argparse.Namespace, which: str) -> Path:
     raise ValueError(f"Unsupported run mode: {which}")
 
 
-def _load_meta_lookup(jsonl_path: Optional[Path]) -> Tuple[Dict[str, Dict[str, Any]], Dict[int, Dict[str, Any]]]:
+def _load_meta_lookup(
+    jsonl_path: Optional[Path],
+) -> Tuple[Dict[str, Dict[str, Any]], Dict[int, Dict[str, Any]], Dict[str, Dict[str, Any]]]:
     by_id: Dict[str, Dict[str, Any]] = {}
     by_idx: Dict[int, Dict[str, Any]] = {}
+    by_q: Dict[str, Dict[str, Any]] = {}
     if not jsonl_path or not jsonl_path.exists():
-        return by_id, by_idx
+        return by_id, by_idx, by_q
     with jsonl_path.open("r", encoding="utf-8") as f:
         idx = 0
         for line in f:
@@ -834,16 +841,19 @@ def _load_meta_lookup(jsonl_path: Optional[Path]) -> Tuple[Dict[str, Dict[str, A
             by_idx[idx] = row
             if row.get("id") is not None:
                 by_id[str(row["id"])] = row
+            q_txt = str(row.get("question") or "").strip()
+            if q_txt:
+                by_q[q_txt] = row
             idx += 1
-    return by_id, by_idx
+    return by_id, by_idx, by_q
 
 
-def _load_baseline_tool_frames(run_dir: Path) -> Dict[Any, int]:
+def _load_baseline_tool_frames(run_dir: Path) -> Dict[str, int]:
     """Best-effort extraction of sampled frames per session from ``all_tool_calls.jsonl``."""
     tc_path = run_dir / "all_tool_calls.jsonl"
     if not tc_path.exists():
         return {}
-    frames_by_sid: Dict[Any, int] = defaultdict(int)
+    frames_by_sid: Dict[str, int] = defaultdict(int)
     with tc_path.open("r", encoding="utf-8") as f:
         for line in f:
             s = line.strip()
@@ -863,7 +873,7 @@ def _load_baseline_tool_frames(run_dir: Path) -> Dict[Any, int]:
                     frames = (res.get("used_budget") or {}).get("sampled_frames_count")
             if frames is not None:
                 try:
-                    frames_by_sid[sid] += int(frames)
+                    frames_by_sid[str(sid)] += int(frames)
                 except Exception:
                     pass
     return dict(frames_by_sid)
@@ -916,7 +926,7 @@ def generate_report(
             except Exception:
                 pass
 
-    meta_by_id, meta_by_idx = _load_meta_lookup(jsonl_path)
+    meta_by_id, meta_by_idx, meta_by_q = _load_meta_lookup(jsonl_path)
     tool_frames_by_sid = _load_baseline_tool_frames(run_dir)
 
     latest_by_idx: Dict[int, Dict[str, Any]] = {}
@@ -933,7 +943,12 @@ def generate_report(
     for idx in sorted(latest_by_idx.keys()):
         rec = latest_by_idx[idx]
         qid = rec.get("id")
-        meta = (meta_by_id.get(str(qid)) if qid is not None else None) or meta_by_idx.get(idx, {})
+        q_raw = str(rec.get("question") or "").split("\nOptions:", 1)[0].strip()
+        meta = (
+            (meta_by_id.get(str(qid)) if qid is not None else None)
+            or meta_by_q.get(q_raw)
+            or meta_by_idx.get(idx, {})
+        )
         budget = rec.get("budget")
         if isinstance(budget, dict):
             total_frames = int(budget.get("total_frames_used") or 0)
@@ -943,7 +958,8 @@ def generate_report(
             verify_frames = int(budget.get("verify_frames") or 0)
             fallback_frames = int(budget.get("fallback_frames") or 0)
         else:
-            total_frames = int(tool_frames_by_sid.get(idx, 0))
+            meta_id = str(qid if qid is not None else meta.get("id", idx))
+            total_frames = int(tool_frames_by_sid.get(meta_id, tool_frames_by_sid.get(str(idx), 0)))
             overview_frames = global_scan_frames = actor_frames = verify_frames = fallback_frames = 0
 
         route = rec.get("route")

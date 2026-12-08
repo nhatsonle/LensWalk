@@ -374,7 +374,21 @@ class BaseVideoObserver(ToolBase):
 
     def _is_transient_error(self, exc: Exception) -> bool:
         """Return whether an exception is worth retrying."""
+        status_code = getattr(exc, "status_code", None)
+        if status_code in {400, 401, 403, 404, 422}:
+            return False
+        exc_name = type(exc).__name__
+        if exc_name in {
+            "BadRequestError",
+            "AuthenticationError",
+            "PermissionDeniedError",
+            "NotFoundError",
+            "UnprocessableEntityError",
+        }:
+            return False
         msg = str(exc).lower()
+        if any(f"error code: {code}" in msg for code in ("400", "401", "403", "404", "422")):
+            return False
         return (
             isinstance(exc, OpenAIError)
             or "rate limit" in msg

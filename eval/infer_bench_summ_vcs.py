@@ -543,29 +543,45 @@ def main():
             print(f"[Resume] Loaded {cnt} finished items with cumulative accuracy {acc / cnt:.4f}")
 
     def _chat_task(chat_hist: list[dict], allowed_names: set[str]):
+        model = args.model_name_or_path
+        kwargs = dict(model=model, messages=chat_hist)
+        max_tok = int(os.getenv("LENSWALK_MAX_TOKENS", "1024"))
+        if max_tok > 0:
+            kwargs["max_tokens"] = max_tok
+        parts = str(kwargs["model"]).rsplit("-", 1)
+        if len(parts) == 2 and parts[1] in {"minimal", "low", "medium", "high"}: 
+            kwargs.update(model=parts[0], reasoning_effort=parts[1])
+        if vcs_agent.tool_format_schema:
+            all_tools = vcs_agent.tool_format_schema
+
+            filtered_tools = [
+                t for t in all_tools
+                if t.get("type") == "function"
+                and t.get("function", {}).get("name") in allowed_names
+            ]
+
+            if filtered_tools:
+                kwargs["tools"] = filtered_tools
+        if "qwen" in str(model).lower():
+            kwargs["extra_body"] = {"enable_thinking": False}
+
         for attempt in range(5):
             try:
-                model = args.model_name_or_path
-                kwargs = dict(model=model, messages=chat_hist)
-                parts = str(kwargs["model"]).rsplit("-", 1)
-                if len(parts) == 2 and parts[1] in {"minimal", "low", "medium", "high"}: 
-                    kwargs.update(model=parts[0], reasoning_effort=parts[1])
-                if vcs_agent.tool_format_schema:
-                    all_tools = vcs_agent.tool_format_schema
-
-                    filtered_tools = [
-                        t for t in all_tools
-                        if t.get("type") == "function"
-                        and t.get("function", {}).get("name") in allowed_names
-                    ]
-
-                    if filtered_tools:
-                        kwargs["tools"] = filtered_tools
-                if model == "qwen3-8b":
-                    kwargs["extra_body"] = {"enable_thinking": False}
-                res =  client.chat.completions.create(**kwargs).choices[0].message
+                res = client.chat.completions.create(**kwargs).choices[0].message
                 return res
             except OpenAIError as e:
+                msg = str(e).lower()
+                if "max_tokens" in kwargs and "max_completion_tokens" in msg:
+                    kwargs["max_completion_tokens"] = kwargs.pop("max_tokens")
+                    continue
+                if "extra_body" in kwargs and any(
+                    tok in msg for tok in ("enable_thinking", "extra_body", "extra_forbidden", "unrecognized")
+                ):
+                    kwargs.pop("extra_body", None)
+                    continue
+                if getattr(e, "status_code", None) in {400, 401, 403, 404, 422} or type(e).__name__ == "BadRequestError":
+                    print(f"[OpenAIError Non-Retryable] {type(e).__name__}: {e}")
+                    return None
                 print(f"[OpenAIError] {type(e).__name__}: {e}")
                 if attempt == 4:
                     print("[Error] Chat request failed after 5 attempts.")
@@ -785,6 +801,7 @@ def main():
 
         conversation_record = {
             "index": session["i"],
+            "id": session["item"].get("id", session["i"]),
             "question": session["item"]["question"],
             "golden_answer": session["gt"],
             "answer": session["output_text"],

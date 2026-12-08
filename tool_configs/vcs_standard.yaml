@@ -56,7 +56,7 @@ tools:
       - The sampling budget is constrained by the stricter of fps and max_total_frames (including default). When the sampling budget is reached, frames are allocated proportionally based on the ratio between the specified segment and the total time range sampling rate.
     _type: func
     base_fps: &stitchedO_base_fps 0.5
-    base_frame_num: &stitchedO_total_frames 128
+    base_frame_num: &stitchedO_total_frames 64
     base_segment_fps: &stitchedO_seg_base_fps 1
     defs:
       TimeInterval:

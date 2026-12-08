@@ -450,14 +450,15 @@ class VCSDispatcher(ToolDispatcher):
         if gi is None:
             raise ValueError("global_interval is outside video duration after clipping")
 
-        # Respect the tool contract: exactly one of num_slices / slice_duration_sec
-        ns = args.get("num_slices")
-        sd = args.get("slice_duration_sec")
-        if (ns is None and sd is None) or (ns is not None and sd is not None):
-            # Do not fix silently; surface to caller for clarity
-            raise ValueError("Provide exactly one of 'num_slices' or 'slice_duration_sec'")
-
+        # Normalize mutually exclusive slice parameters gracefully for smaller models.
         out = dict(args)
+        ns = out.get("num_slices")
+        sd = out.get("slice_duration_sec")
+        if ns is None and sd is None:
+            out["num_slices"] = 8
+        elif ns is not None and sd is not None:
+            out.pop("slice_duration_sec", None)
+
         out["global_interval"] = gi
         return out
 

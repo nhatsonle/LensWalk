@@ -26,9 +26,9 @@ Given the video duration, optional global overview, optional subtitles, and the 
 Evaluate the nature of the question (e.g., `summarization`, `global_theme`, `global_counting`, `local_event`, `comparison`) and pick ONE `route`:
 
 1. **`DIRECT_ANSWER`** (`hypotheses: []`):
-   - Use ONLY for high-level global questions (e.g., overall video summary, main topic, genre, general setting, high-level tone) when the `Overview Summary` (and/or `Subtitles`) ALREADY clearly and reliably answers the question.
-   - NEVER use `DIRECT_ANSWER` if the overview was skipped/failed without sufficient subtitles, OR if fine visual details (reading small text/signs, precise object counts, brief local actions) are required.
-   - Set `direct_answer` directly. For multiple-choice questions, `direct_answer` MUST be ONLY the single option letter (e.g., `"A"`, `"B"`, `"C"`, or `"D"`).
+   - Use ONLY for high-level global questions (`query_type` MUST be `"summarization"` or `"global_theme"`) when the `Overview Summary` (and/or `Subtitles`) ALREADY clearly and reliably answers the question.
+   - NEVER use `DIRECT_ANSWER` for `local_event`, `comparison`, or `global_counting`, NEVER if the overview was skipped/failed without sufficient subtitles, and NEVER if fine visual details (reading small text/signs, precise object counts, brief local actions) are required.
+   - Set `direct_answer` directly. For multiple-choice questions, `direct_answer` MUST be ONLY ONE single option letter (e.g., `"A"`, `"B"`, `"C"`, or `"D"`).
 
 2. **`GLOBAL_SCAN`** (`hypotheses: []`):
    - Use for holistic/whole-video questions (e.g., detailed video summarization, full chronological progression, global counting across the entire video) when the coarse overview is insufficient.
@@ -54,10 +54,10 @@ Return ONLY a valid JSON object matching this exact schema:
 {{
   "route": "DIRECT_ANSWER" | "GLOBAL_SCAN" | "SINGLE_HYPOTHESIS" | "MULTI_HYPOTHESIS",
   "query_type": "summarization" | "global_theme" | "global_counting" | "local_event" | "comparison",
-  "reasoning": "Brief justification of query type, sufficiency of overview/subtitles, and chosen route.",
   "direct_answer": null or "answer string (required if route == DIRECT_ANSWER)",
   "global_scan_query": null or "Chronological scan query (used if route == GLOBAL_SCAN)",
   "global_scan_slices": null or 6,
+  "reasoning": "Concise justification (<= 2 sentences) of query type, overview sufficiency, and chosen route.",
   "hypotheses": [
     {{
       "hypothesis_id": "H1",
@@ -120,7 +120,7 @@ Review all Actor Evidence Reports, global timeline coverage, and remaining frame
 ### Decision Policy (Choose ONE action)
 1. **`FINISH`**:
    - Choose when Actor evidence directly and consistently answers ALL parts of the question, OR when remaining budget / replans are exhausted and you must provide the best grounded answer.
-   - For multiple-choice questions, `final_answer` MUST be ONLY the option letter (e.g., "A", "B", "C", or "D").
+   - For multiple-choice questions, `final_answer` MUST be ONLY ONE single option letter (e.g., "A", "B", "C", or "D") — NEVER return "None of the above", a refusal sentence, or multiple letters; even if evidence is weak, pick the single most plausible option letter.
 
 2. **`STITCHED_VERIFY`** (Allowed ONLY if `has_stitched_verified == False` and `remaining_budget >= 8`):
    - Choose when:
@@ -133,11 +133,11 @@ Review all Actor Evidence Reports, global timeline coverage, and remaining frame
    - Specify 1 or 2 disjoint `fallback_intervals` chosen from `uncovered_intervals` and a `fallback_query`.
 
 ### Output Format (Strict JSON)
-Return ONLY a valid JSON object matching this schema:
+Return ONLY a valid JSON object matching this schema (put `final_answer` BEFORE `reasoning`, and keep `reasoning` concise in <= 2 sentences):
 {{
   "action": "FINISH" | "STITCHED_VERIFY" | "FALLBACK_REPLAN",
-  "reasoning": "Concise explanation grounded in Actor reports and coverage.",
   "final_answer": null or "answer string",
+  "reasoning": "Concise explanation (<= 2 sentences) grounded in Actor reports and coverage.",
   "verify_segments": null or [{{"interval": {{"start_sec": 10.0, "end_sec": 18.0}}, "fps": 1.0}}],
   "verify_query": null or "Direct comparison or verification question.",
   "fallback_intervals": null or [{{"start_sec": 300.0, "end_sec": 600.0}}],
@@ -159,11 +159,12 @@ You are the Orchestrator Agent finalizing the answer after direct visual cross-v
 
 ### Instructions
 Synthesize the final answer strictly grounded in the verified visual evidence.
-- If the question is a multiple-choice question, return ONLY ONE single option letter (e.g., "A", "B", "C", or "D") in `final_answer` — NEVER return multiple letters such as "A, B".
+- If the question is a multiple-choice question, return ONLY ONE single option letter (e.g., "A", "B", "C", or "D") in `final_answer` — NEVER return "None of the above", a refusal sentence, or multiple letters such as "A, B".
 - Otherwise, provide a concise, direct, accurate answer in `final_answer`.
+- Keep `reasoning` concise (<= 2 sentences).
 
 Return ONLY valid JSON:
-{{"reasoning": "...", "final_answer": "..."}}
+{{"final_answer": "...", "reasoning": "..."}}
 """
 
 ORCHESTRATOR_GLOBAL_SCAN_SYNTHESIS_PROMPT = """
@@ -185,9 +186,10 @@ You are the Orchestrator Agent finalizing the answer after a chronological whole
 
 ### Instructions
 Synthesize the final answer strictly grounded in the chronological scan observation (and overview/subtitles where consistent).
-- If the question is a multiple-choice question, return ONLY ONE single option letter (e.g., "A", "B", "C", or "D") in `final_answer` — NEVER return multiple letters such as "A, B".
+- If the question is a multiple-choice question, return ONLY ONE single option letter (e.g., "A", "B", "C", or "D") in `final_answer` — NEVER return "None of the above", a refusal sentence, or multiple letters such as "A, B".
 - Otherwise, provide a concise, direct, accurate answer in `final_answer`.
+- Keep `reasoning` concise (<= 2 sentences).
 
 Return ONLY valid JSON:
-{{"reasoning": "...", "final_answer": "..."}}
+{{"final_answer": "...", "reasoning": "..."}}
 """
