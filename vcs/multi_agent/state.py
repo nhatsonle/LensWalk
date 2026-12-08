@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
 from dataclasses import dataclass, field
@@ -92,8 +93,9 @@ def call_chat_with_retry(
         kwargs["tool_choice"] = tool_choice
     if response_format is not None:
         kwargs["response_format"] = response_format
-    if max_tokens is not None:
-        kwargs["max_tokens"] = max_tokens
+    resolved_max_tokens = max_tokens if max_tokens is not None else int(os.getenv("LENSWALK_MAX_TOKENS", "1024"))
+    if resolved_max_tokens > 0:
+        kwargs["max_tokens"] = resolved_max_tokens
     if "qwen" in str(model).lower():
         kwargs["extra_body"] = {"enable_thinking": False}
 
@@ -103,6 +105,9 @@ def call_chat_with_retry(
             return client.chat.completions.create(**kwargs)
         except Exception as exc:
             msg = str(exc).lower()
+            if "max_tokens" in kwargs and "max_completion_tokens" in msg:
+                kwargs["max_completion_tokens"] = kwargs.pop("max_tokens")
+                continue
             if "response_format" in kwargs and (
                 "response_format" in msg or "json_schema" in msg or "json_object" in msg or "unsupported" in msg
             ):

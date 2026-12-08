@@ -118,6 +118,8 @@ def main(argv: Optional[List[str]] = None) -> Dict[str, Any]:
         os.environ["MLLM_BACKEND"] = args.mllm_backend
     elif not os.getenv("MLLM_BACKEND"):
         os.environ["MLLM_BACKEND"] = args.model_name_or_path
+    if args.llm_backend != "auto":
+        os.environ["LENSWALK_LLM_BACKEND"] = args.llm_backend
 
     if not args.bench_name and not (args.video_path and args.question):
         raise ValueError("Provide either --bench_name or both --video_path and --question.")

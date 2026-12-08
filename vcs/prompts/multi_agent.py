@@ -159,7 +159,7 @@ You are the Orchestrator Agent finalizing the answer after direct visual cross-v
 
 ### Instructions
 Synthesize the final answer strictly grounded in the verified visual evidence.
-- If the question is a multiple-choice question, return ONLY the single option letter (e.g., "A", "B", "C", or "D") in `final_answer`.
+- If the question is a multiple-choice question, return ONLY ONE single option letter (e.g., "A", "B", "C", or "D") in `final_answer` — NEVER return multiple letters such as "A, B".
 - Otherwise, provide a concise, direct, accurate answer in `final_answer`.
 
 Return ONLY valid JSON:
@@ -185,7 +185,7 @@ You are the Orchestrator Agent finalizing the answer after a chronological whole
 
 ### Instructions
 Synthesize the final answer strictly grounded in the chronological scan observation (and overview/subtitles where consistent).
-- If the question is a multiple-choice question, return ONLY the single option letter (e.g., "A", "B", "C", or "D") in `final_answer`.
+- If the question is a multiple-choice question, return ONLY ONE single option letter (e.g., "A", "B", "C", or "D") in `final_answer` — NEVER return multiple letters such as "A, B".
 - Otherwise, provide a concise, direct, accurate answer in `final_answer`.
 
 Return ONLY valid JSON:

@@ -254,7 +254,7 @@ def build_llm_client(
     api_key: Optional[str] = None,
     base_url: Optional[str] = None,
     api_version: Optional[str] = None,
-    timeout: int = 900,
+    timeout: Optional[int] = None,
 ) -> Any:
     """Construct either a LiteLLM-backed or OpenAI-SDK-backed chat client.
 
@@ -263,7 +263,7 @@ def build_llm_client(
     for_tool:
         When True, prefer ``TOOL_OPENAI_*`` environment variables with fallback to ``OPENAI_*``.
     backend:
-        ``"litellm"``, ``"openai"``, or ``"auto"`` (defaults to ``"litellm"`` if available, else ``"openai"``).
+        ``"litellm"``, ``"openai"``, or ``"auto"`` (defaults to ``LENSWALK_LLM_BACKEND``, then ``"litellm"`` if available, else ``"openai"``).
     """
     creds = resolve_api_credentials(
         for_tool=for_tool,
@@ -271,20 +271,25 @@ def build_llm_client(
         base_url=base_url,
         api_version=api_version,
     )
+    effective_timeout = int(timeout if timeout is not None else os.getenv("LENSWALK_LLM_TIMEOUT", "240"))
     selected = (backend or os.getenv("LENSWALK_LLM_BACKEND", "auto")).lower()
     if selected == "auto":
-        selected = "litellm" if litellm is not None else "openai"
+        env_backend = (os.getenv("LENSWALK_LLM_BACKEND") or "").strip().lower()
+        if env_backend in {"litellm", "openai"}:
+            selected = env_backend
+        else:
+            selected = "litellm" if litellm is not None else "openai"
 
     if selected == "litellm":
         return LiteLLMOpenAIClient(
             api_key=creds["api_key"],
             base_url=creds["base_url"],
             api_version=creds["api_version"],
-            timeout=timeout,
+            timeout=effective_timeout,
         )
     if selected == "openai":
         if OpenAI is None:
             raise RuntimeError("The openai SDK is not installed. Install it with `pip install openai`.")
-        return OpenAI(api_key=creds["api_key"], base_url=creds["base_url"], timeout=timeout)
+        return OpenAI(api_key=creds["api_key"], base_url=creds["base_url"], timeout=effective_timeout)
 
     raise ValueError(f"Unsupported LLM backend '{selected}'. Expected 'auto', 'litellm', or 'openai'.")

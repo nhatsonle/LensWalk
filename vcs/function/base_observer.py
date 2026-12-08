@@ -441,6 +441,9 @@ class BaseVideoObserver(ToolBase):
             "messages": messages,
             "temperature": 0.2,
         }
+        obs_max_tokens = int(os.getenv("LENSWALK_OBSERVER_MAX_TOKENS", "1536"))
+        if obs_max_tokens > 0:
+            kwargs["max_tokens"] = obs_max_tokens
         if response_format:
             kwargs["response_format"] = response_format
         parts = str(kwargs["model"]).rsplit("-", 1)
@@ -453,6 +456,9 @@ class BaseVideoObserver(ToolBase):
             return client.chat.completions.create(**kwargs)
         except Exception as exc:
             msg = str(exc).lower()
+            if "max_tokens" in kwargs and "max_completion_tokens" in msg:
+                kwargs["max_completion_tokens"] = kwargs.pop("max_tokens")
+                return client.chat.completions.create(**kwargs)
             if "extra_body" in kwargs and any(
                 tok in msg
                 for tok in (
