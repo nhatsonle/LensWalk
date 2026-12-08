@@ -15,6 +15,7 @@ from ..data_models import (
     VerifySegmentSpec,
 )
 from ..prompts.multi_agent import (
+    ORCHESTRATOR_GLOBAL_SCAN_SYNTHESIS_PROMPT,
     ORCHESTRATOR_PLAN_PROMPT,
     ORCHESTRATOR_POST_VERIFY_PROMPT,
     ORCHESTRATOR_SYNTHESIS_PROMPT,
@@ -221,6 +222,7 @@ class MultiAgentCoordinator:
         overview_text: str,
         subtitles: Any,
         state: SharedVideoState,
+        overview_skipped_reason: Optional[str] = None,
     ) -> Tuple[OrchestratorPlan, List[Dict[str, Any]]]:
         rem = state.remaining_budget
         reserve = min(self.verify_reserve_frames, max(0, rem - self.min_actor_frames))
@@ -248,8 +250,25 @@ class MultiAgentCoordinator:
 
         hypotheses: List[Hypothesis] = []
         reasoning = ""
+        raw_route = ""
+        query_type = ""
+        direct_answer_raw: Any = None
+        global_scan_query_raw: Any = None
+        parsed_slices: Optional[int] = None
+
         if isinstance(parsed, dict):
             reasoning = str(parsed.get("reasoning") or "")
+            raw_route = str(parsed.get("route") or "").strip().upper()
+            query_type = str(parsed.get("query_type") or "").strip()
+            direct_answer_raw = parsed.get("direct_answer")
+            global_scan_query_raw = parsed.get("global_scan_query")
+            slices_raw = parsed.get("global_scan_slices")
+            if slices_raw is not None and not isinstance(slices_raw, bool):
+                try:
+                    parsed_slices = max(2, min(12, int(slices_raw)))
+                except (TypeError, ValueError):
+                    parsed_slices = None
+
             for idx, h_raw in enumerate(parsed.get("hypotheses") or []):
                 if not isinstance(h_raw, dict):
                     continue
@@ -270,6 +289,52 @@ class MultiAgentCoordinator:
                     continue
 
         hypotheses = _deduplicate_overlapping_hypotheses(hypotheses, state.duration_sec)
+        has_scan_tool = bool(self.dispatcher.get_tool_schemas({"scan_observer"}))
+
+        if raw_route == "DIRECT_ANSWER":
+            has_visual_or_text_context = (overview_skipped_reason is None) or bool(subtitles)
+            direct_answer_str = str(direct_answer_raw).strip() if direct_answer_raw is not None else ""
+            if has_visual_or_text_context and direct_answer_str:
+                plan = OrchestratorPlan(
+                    route="DIRECT_ANSWER",
+                    query_type=query_type,
+                    reasoning=reasoning or "Direct answer from overview/subtitles.",
+                    hypotheses=[],
+                    direct_answer=direct_answer_str,
+                )
+                return plan, messages + [{"role": "assistant", "content": raw_content}]
+
+            state.log(
+                "[Phase 1: Guardrail] Rejected DIRECT_ANSWER "
+                f"(overview_skipped_reason={overview_skipped_reason}, has_subtitles={bool(subtitles)}, "
+                f"empty_answer={not direct_answer_str}); downgrading."
+            )
+            if not hypotheses and state.remaining_budget >= self.min_actor_frames and has_scan_tool and state.remaining_budget >= 4:
+                plan = OrchestratorPlan(
+                    route="GLOBAL_SCAN",
+                    query_type=query_type,
+                    reasoning=(
+                        f"{reasoning} [Guardrail downgraded DIRECT_ANSWER to GLOBAL_SCAN due to insufficient grounding.]"
+                    ).strip(),
+                    hypotheses=[],
+                    global_scan_query=str(global_scan_query_raw or question),
+                    global_scan_slices=parsed_slices,
+                )
+                return plan, messages + [{"role": "assistant", "content": raw_content}]
+
+        elif raw_route == "GLOBAL_SCAN":
+            if has_scan_tool and state.remaining_budget >= 4:
+                plan = OrchestratorPlan(
+                    route="GLOBAL_SCAN",
+                    query_type=query_type,
+                    reasoning=reasoning or "Chronological global scan.",
+                    hypotheses=[],
+                    global_scan_query=str(global_scan_query_raw or question),
+                    global_scan_slices=parsed_slices,
+                )
+                return plan, messages + [{"role": "assistant", "content": raw_content}]
+            state.log("[Phase 1: Guardrail] GLOBAL_SCAN unavailable; falling back to hypothesis flow.")
+
         if not hypotheses:
             hypotheses = [
                 Hypothesis(
@@ -281,7 +346,13 @@ class MultiAgentCoordinator:
                 )
             ]
         hypotheses = _normalize_budget_split(hypotheses, allocatable)
-        plan = OrchestratorPlan(reasoning=reasoning or "Normalized plan.", hypotheses=hypotheses)
+        norm_route = "SINGLE_HYPOTHESIS" if len(hypotheses) == 1 else "MULTI_HYPOTHESIS"
+        plan = OrchestratorPlan(
+            route=norm_route,  # type: ignore[arg-type]
+            query_type=query_type,
+            reasoning=reasoning or "Normalized plan.",
+            hypotheses=hypotheses,
+        )
         return plan, messages + [{"role": "assistant", "content": raw_content}]
 
     def _run_actors_parallel(
@@ -546,6 +617,129 @@ class MultiAgentCoordinator:
         final_answer = str(parsed.get("final_answer") or raw_text).strip()
         return final_answer, stitched_obs_text
 
+    def _run_global_scan(
+        self,
+        *,
+        plan: OrchestratorPlan,
+        question: str,
+        overview_text: str,
+        video_path: str,
+        subtitles: Any,
+        state: SharedVideoState,
+        session_id: Any,
+    ) -> Tuple[str, str, str]:
+        """Run a chronological whole-video ``scan_observer`` pass and synthesize the final answer."""
+        scan_cap = max(4, min(state.remaining_budget, 96))
+        if plan.global_scan_slices is not None:
+            num_slices = int(plan.global_scan_slices)
+        else:
+            num_slices = min(8, max(2, int(round(state.duration_sec / 60.0)) or 4))
+        num_slices = max(2, min(12, num_slices, scan_cap))
+        fps = round(max(0.05, min(1.0, scan_cap / max(1.0, state.duration_sec))), 4)
+        scan_query = plan.global_scan_query or question
+        global_itv = {"start_sec": 0.0, "end_sec": round(state.duration_sec, 2)}
+
+        t0 = time.time()
+        err_msg: Optional[str] = None
+        frames_used = 0
+        scan_obs_text = "Global scan unavailable."
+        try:
+            res = self.dispatcher.call_tool(
+                {
+                    "name": "scan_observer",
+                    "arguments": {
+                        "global_interval": global_itv,
+                        "num_slices": num_slices,
+                        "query": scan_query,
+                        "fps": fps,
+                        "max_total_frames": scan_cap,
+                    },
+                },
+                video_path=video_path,
+                subtitles=subtitles,
+                duration_sec=state.duration_sec,
+                max_budget_cap=scan_cap,
+            )
+            obs_text, payload = _extract_payload_and_text(res)
+            scan_obs_text = obs_text
+            cov: List[TimeInterval] = []
+            subject_updates: Dict[str, Any] = {}
+            if isinstance(payload, dict):
+                frames_used = int((payload.get("used_budget") or {}).get("sampled_frames_count") or 0)
+                for cv_item in payload.get("coverage") or []:
+                    if isinstance(cv_item, dict):
+                        cov.append(TimeInterval(**cv_item))
+                subject_updates = _extract_subject_updates(payload)
+            t1 = time.time()
+            state.record_usage(
+                phase="global_scan",
+                frames=frames_used,
+                coverage=cov,
+                mark_covered=True,
+                subject_updates=subject_updates,
+                log_entry={
+                    "session_id": session_id,
+                    "phase": "global_scan",
+                    "hypothesis_id": None,
+                    "tool_name": "scan_observer",
+                    "tool_args": {
+                        "global_interval": global_itv,
+                        "num_slices": num_slices,
+                        "query": scan_query,
+                        "fps": fps,
+                        "max_total_frames": scan_cap,
+                    },
+                    "interval": [c.model_dump() for c in cov],
+                    "frames_used": frames_used,
+                    "duration": t1 - t0,
+                    "error": None,
+                },
+            )
+        except Exception as exc:
+            err_msg = str(exc) or repr(exc)
+            t1 = time.time()
+            state.record_usage(
+                phase="global_scan",
+                frames=0,
+                log_entry={
+                    "session_id": session_id,
+                    "phase": "global_scan",
+                    "hypothesis_id": None,
+                    "tool_name": "scan_observer",
+                    "tool_args": {
+                        "global_interval": global_itv,
+                        "num_slices": num_slices,
+                        "query": scan_query,
+                        "fps": fps,
+                        "max_total_frames": scan_cap,
+                    },
+                    "frames_used": 0,
+                    "duration": t1 - t0,
+                    "error": err_msg,
+                },
+            )
+            scan_obs_text = f"[Global scan error] {err_msg}"
+
+        synth_prompt = ORCHESTRATOR_GLOBAL_SCAN_SYNTHESIS_PROMPT.format(
+            question=question,
+            duration_sec=state.duration_sec,
+            overview_summary=overview_text,
+            subtitles_summary=_format_subtitles_for_planner(subtitles),
+            global_scan_observation=scan_obs_text,
+            subject_registry=json.dumps(state.subject_registry.subject_registry, ensure_ascii=False),
+        )
+        resp = call_chat_with_retry(
+            self.llm_client,
+            model=self.orchestrator_model,
+            messages=[{"role": "user", "content": synth_prompt}],
+            response_format={"type": "json_object"},
+        )
+        raw_text = getattr(resp.choices[0].message, "content", "") or ""
+        parsed = extract_json_object(raw_text) or {}
+        final_answer = str(parsed.get("final_answer") or raw_text).strip()
+        synth_reasoning = str(parsed.get("reasoning") or raw_text).strip()
+        return final_answer, synth_reasoning, scan_obs_text
+
     def run(
         self,
         *,
@@ -589,129 +783,171 @@ class MultiAgentCoordinator:
                 f"remaining_budget={state.remaining_budget}"
             )
 
-        # 2. Orchestrator Phase 1: Hypothesis Generation
-        state.log("[Phase 1: Orchestrator Plan] Generating hypotheses...")
+        # 2. Orchestrator Phase 1: Query-Aware Routing & Hypothesis Generation
+        state.log("[Phase 1: Orchestrator Plan] Evaluating query route and hypotheses...")
         plan, plan_messages = self._plan_hypotheses(
             question=question,
             overview_text=overview_text,
             subtitles=subtitles,
             state=state,
+            overview_skipped_reason=overview_skip_reason,
         )
-        hyp_desc = ", ".join(
-            f"{h.hypothesis_id}[{h.interval.start_sec:.1f}-{h.interval.end_sec:.1f}s, {h.allocated_frames}f]"
-            for h in plan.hypotheses
-        )
-        state.log(f"[Phase 1: Orchestrator Plan] K={len(plan.hypotheses)} -> {hyp_desc}")
-
-        # 3. Parallel Actor Execution
-        state.log(f"[Phase 1b: Actors] Launching {len(plan.hypotheses)} Actor(s)...")
-        _, actor_histories = self._run_actors_parallel(
-            hypotheses=plan.hypotheses,
-            question=question,
-            video_path=video_path,
-            state=state,
-            session_id=session_id,
-            subtitles=subtitles,
-            phase="actor",
+        state.log(
+            f"[Phase 1: Orchestrator Plan] route={plan.route}"
+            + (f" | query_type={plan.query_type}" if plan.query_type else "")
         )
 
-        # 4. Orchestrator Phase 2: Synthesis, Fallback Replan, and Stitched Verify
         decision_trace: List[Dict[str, Any]] = []
+        actor_histories: Dict[str, List[Dict[str, Any]]] = {}
         stitched_observation: Optional[str] = None
+        global_scan_observation: Optional[str] = None
         final_answer: Optional[str] = None
 
-        for _ in range(self.max_replans + 2):
-            state.log("[Phase 2: Synthesis] Reviewing Actor reports...")
-            decision, raw_decision = self._synthesize_decision(question=question, state=state)
-            state.log(f"[Phase 2: Synthesis] Decision={decision.action} | {decision.reasoning}")
+        if plan.route == "DIRECT_ANSWER":
+            state.log("[Phase 1: Direct Answer] Overview/subtitles sufficient; skipping Actors and Phase 2.")
+            final_answer = (plan.direct_answer or "").strip()
             decision_trace.append(
                 {
-                    "action": decision.action,
-                    "reasoning": decision.reasoning,
-                    "raw": raw_decision,
+                    "action": "DIRECT_ANSWER",
+                    "reasoning": plan.reasoning,
+                    "raw": "",
                 }
             )
+        elif plan.route == "GLOBAL_SCAN":
+            state.log("[Phase 1b: Global Scan] Running chronological scan_observer across whole video...")
+            final_answer, scan_reasoning, global_scan_observation = self._run_global_scan(
+                plan=plan,
+                question=question,
+                overview_text=overview_text,
+                video_path=video_path,
+                subtitles=subtitles,
+                state=state,
+                session_id=session_id,
+            )
+            state.log(
+                f"[Phase 1b: Global Scan] Completed | global_scan_frames={state.global_scan_frames}"
+            )
+            decision_trace.append(
+                {
+                    "action": "GLOBAL_SCAN",
+                    "reasoning": scan_reasoning,
+                    "raw": "",
+                }
+            )
+        else:
+            hyp_desc = ", ".join(
+                f"{h.hypothesis_id}[{h.interval.start_sec:.1f}-{h.interval.end_sec:.1f}s, {h.allocated_frames}f]"
+                for h in plan.hypotheses
+            )
+            state.log(f"[Phase 1: Orchestrator Plan] K={len(plan.hypotheses)} -> {hyp_desc}")
 
-            if decision.action == "FALLBACK_REPLAN":
-                uncovered = state.get_uncovered_intervals(min_span=10.0)
+            # 3. Parallel Actor Execution
+            state.log(f"[Phase 1b: Actors] Launching {len(plan.hypotheses)} Actor(s)...")
+            _, actor_histories = self._run_actors_parallel(
+                hypotheses=plan.hypotheses,
+                question=question,
+                video_path=video_path,
+                state=state,
+                session_id=session_id,
+                subtitles=subtitles,
+                phase="actor",
+            )
+
+            # 4. Orchestrator Phase 2: Synthesis, Fallback Replan, and Stitched Verify
+            for _ in range(self.max_replans + 2):
+                state.log("[Phase 2: Synthesis] Reviewing Actor reports...")
+                decision, raw_decision = self._synthesize_decision(question=question, state=state)
+                state.log(f"[Phase 2: Synthesis] Decision={decision.action} | {decision.reasoning}")
+                decision_trace.append(
+                    {
+                        "action": decision.action,
+                        "reasoning": decision.reasoning,
+                        "raw": raw_decision,
+                    }
+                )
+
+                if decision.action == "FALLBACK_REPLAN":
+                    uncovered = state.get_uncovered_intervals(min_span=10.0)
+                    if (
+                        state.replan_count < self.max_replans
+                        and state.remaining_budget >= self.min_actor_frames
+                        and uncovered
+                    ):
+                        state.replan_count += 1
+                        chosen_intervals = decision.fallback_intervals or uncovered[:2]
+                        fb_query = decision.fallback_query or question
+                        fb_hypotheses = [
+                            Hypothesis(
+                                hypothesis_id=f"F{state.replan_count}_{idx + 1}",
+                                interval=itv,
+                                sub_query=fb_query,
+                                rationale="Fallback exploration of previously uncovered intervals.",
+                                allocated_frames=max(
+                                    1,
+                                    min(state.remaining_budget, state.remaining_budget // min(2, len(chosen_intervals))),
+                                ),
+                            )
+                            for idx, itv in enumerate(chosen_intervals[:2])
+                        ]
+                        fb_hypotheses = _deduplicate_overlapping_hypotheses(fb_hypotheses, state.duration_sec)
+                        if fb_hypotheses:
+                            fb_hypotheses = _normalize_budget_split(fb_hypotheses, state.remaining_budget)
+                            state.log(
+                                f"[Phase 2: Fallback Replan #{state.replan_count}] "
+                                f"Running {len(fb_hypotheses)} fallback Actor(s)..."
+                            )
+                            _, fb_hist = self._run_actors_parallel(
+                                hypotheses=fb_hypotheses,
+                                question=fb_query,
+                                video_path=video_path,
+                                state=state,
+                                session_id=session_id,
+                                subtitles=subtitles,
+                                phase="fallback",
+                            )
+                            actor_histories.update(fb_hist)
+                            continue
+
                 if (
-                    state.replan_count < self.max_replans
-                    and state.remaining_budget >= self.min_actor_frames
-                    and uncovered
+                    decision.action == "STITCHED_VERIFY"
+                    and not state.has_stitched_verified
+                    and state.remaining_budget >= 8
+                    and decision.verify_segments
                 ):
-                    state.replan_count += 1
-                    chosen_intervals = decision.fallback_intervals or uncovered[:2]
-                    fb_query = decision.fallback_query or question
-                    fb_hypotheses = [
-                        Hypothesis(
-                            hypothesis_id=f"F{state.replan_count}_{idx + 1}",
-                            interval=itv,
-                            sub_query=fb_query,
-                            rationale="Fallback exploration of previously uncovered intervals.",
-                            allocated_frames=max(
-                                1,
-                                min(state.remaining_budget, state.remaining_budget // min(2, len(chosen_intervals))),
-                            ),
-                        )
-                        for idx, itv in enumerate(chosen_intervals[:2])
-                    ]
-                    fb_hypotheses = _deduplicate_overlapping_hypotheses(fb_hypotheses, state.duration_sec)
-                    if fb_hypotheses:
-                        fb_hypotheses = _normalize_budget_split(fb_hypotheses, state.remaining_budget)
-                        state.log(
-                            f"[Phase 2: Fallback Replan #{state.replan_count}] "
-                            f"Running {len(fb_hypotheses)} fallback Actor(s)..."
-                        )
-                        _, fb_hist = self._run_actors_parallel(
-                            hypotheses=fb_hypotheses,
-                            question=fb_query,
-                            video_path=video_path,
-                            state=state,
-                            session_id=session_id,
-                            subtitles=subtitles,
-                            phase="fallback",
-                        )
-                        actor_histories.update(fb_hist)
-                        continue
+                    segs_desc = ", ".join(
+                        f"[{s.interval.start_sec:.1f}-{s.interval.end_sec:.1f}s@{s.fps}fps]"
+                        for s in decision.verify_segments
+                    )
+                    state.log(f"[Phase 2: Stitched Verify] Calling stitched_observer on {segs_desc}...")
+                    final_answer, stitched_observation = self._run_stitched_verify(
+                        decision=decision,
+                        question=question,
+                        video_path=video_path,
+                        subtitles=subtitles,
+                        state=state,
+                        session_id=session_id,
+                    )
+                    state.log(f"[Phase 2: Stitched Verify] Completed | verify_frames={state.verify_frames}")
+                    break
 
-            if (
-                decision.action == "STITCHED_VERIFY"
-                and not state.has_stitched_verified
-                and state.remaining_budget >= 8
-                and decision.verify_segments
-            ):
-                segs_desc = ", ".join(
-                    f"[{s.interval.start_sec:.1f}-{s.interval.end_sec:.1f}s@{s.fps}fps]"
-                    for s in decision.verify_segments
-                )
-                state.log(f"[Phase 2: Stitched Verify] Calling stitched_observer on {segs_desc}...")
-                final_answer, stitched_observation = self._run_stitched_verify(
-                    decision=decision,
-                    question=question,
-                    video_path=video_path,
-                    subtitles=subtitles,
-                    state=state,
-                    session_id=session_id,
-                )
-                state.log(f"[Phase 2: Stitched Verify] Completed | verify_frames={state.verify_frames}")
+                # FINISH (or fallback when guardrails prevent extra actions)
+                if decision.final_answer is not None and str(decision.final_answer).strip():
+                    final_answer = str(decision.final_answer).strip()
+                    break
+
+                # If Orchestrator requested a disallowed action without final_answer, pick best candidate.
+                candidates = [
+                    r.candidate_answer
+                    for r in state.actor_reports
+                    if r.status != "NOT_FOUND" and r.candidate_answer
+                ]
+                final_answer = candidates[0] if candidates else decision.reasoning
                 break
-
-            # FINISH (or fallback when guardrails prevent extra actions)
-            if decision.final_answer is not None and str(decision.final_answer).strip():
-                final_answer = str(decision.final_answer).strip()
-                break
-
-            # If Orchestrator requested a disallowed action without final_answer, pick best candidate.
-            candidates = [
-                r.candidate_answer
-                for r in state.actor_reports
-                if r.status != "NOT_FOUND" and r.candidate_answer
-            ]
-            final_answer = candidates[0] if candidates else decision.reasoning
-            break
 
         return {
             "final_answer": final_answer or "",
+            "route": plan.route,
+            "query_type": plan.query_type,
             "overview_skipped_reason": overview_skip_reason,
             "overview_text": overview_text,
             "plan": plan.model_dump(),
@@ -720,6 +956,7 @@ class MultiAgentCoordinator:
             "actor_histories": actor_histories,
             "decision_trace": decision_trace,
             "stitched_observation": stitched_observation,
+            "global_scan_observation": global_scan_observation,
             "budget": state.budget_breakdown(),
             "covered_intervals": [iv.model_dump() for iv in state.get_covered_intervals()],
             "replan_count": state.replan_count,

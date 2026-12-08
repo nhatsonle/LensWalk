@@ -186,6 +186,8 @@ def main(argv: Optional[List[str]] = None) -> Dict[str, Any]:
             "question": args.question,
             "video_path": args.video_path,
             "answer": out["final_answer"],
+            "route": out.get("route"),
+            "query_type": out.get("query_type"),
             "budget": out["budget"],
             "replan_count": out["replan_count"],
             "has_stitched_verified": out["has_stitched_verified"],
@@ -194,6 +196,7 @@ def main(argv: Optional[List[str]] = None) -> Dict[str, Any]:
             "actor_reports": out["actor_reports"],
             "decision_trace": out["decision_trace"],
             "stitched_observation": out["stitched_observation"],
+            "global_scan_observation": out.get("global_scan_observation"),
             "actor_histories": _strip_actor_histories(out["actor_histories"]),
             "elapsed_sec": round(elapsed, 2),
         }
@@ -288,6 +291,8 @@ def main(argv: Optional[List[str]] = None) -> Dict[str, Any]:
                 "golden_answer": gt,
                 "answer": pred,
                 "score": score,
+                "route": out.get("route"),
+                "query_type": out.get("query_type"),
                 "budget": out["budget"],
                 "replan_count": out["replan_count"],
                 "has_stitched_verified": out["has_stitched_verified"],
@@ -296,6 +301,7 @@ def main(argv: Optional[List[str]] = None) -> Dict[str, Any]:
                 "actor_reports": out["actor_reports"],
                 "decision_trace": out["decision_trace"],
                 "stitched_observation": out["stitched_observation"],
+                "global_scan_observation": out.get("global_scan_observation"),
                 "actor_histories": _strip_actor_histories(out["actor_histories"]),
                 "subject_registry": out["subject_registry"],
                 "elapsed_sec": round(elapsed, 2),
@@ -313,9 +319,12 @@ def main(argv: Optional[List[str]] = None) -> Dict[str, Any]:
                 "answer": "",
                 "score": 0.0,
                 "error": err_str,
+                "route": None,
+                "query_type": None,
                 "budget": {
                     "total_frame_budget": args.total_frame_budget,
                     "overview_frames": 0,
+                    "global_scan_frames": 0,
                     "actor_frames": 0,
                     "verify_frames": 0,
                     "fallback_frames": 0,
@@ -329,6 +338,7 @@ def main(argv: Optional[List[str]] = None) -> Dict[str, Any]:
                 "actor_reports": [],
                 "decision_trace": [],
                 "stitched_observation": None,
+                "global_scan_observation": None,
                 "actor_histories": {},
                 "subject_registry": {},
                 "elapsed_sec": round(elapsed, 2),
@@ -367,9 +377,24 @@ def main(argv: Optional[List[str]] = None) -> Dict[str, Any]:
         "accuracy": (sum(r.get("score", 0.0) for r in all_records) / n) if n else 0.0,
         "avg_total_frames": (sum(r["budget"]["total_frames_used"] for r in all_records) / n) if n else 0.0,
         "avg_overview_frames": (sum(r["budget"]["overview_frames"] for r in all_records) / n) if n else 0.0,
+        "avg_global_scan_frames": (
+            sum(r["budget"].get("global_scan_frames", 0) for r in all_records) / n
+        )
+        if n
+        else 0.0,
         "avg_actor_frames": (sum(r["budget"]["actor_frames"] for r in all_records) / n) if n else 0.0,
         "avg_verify_frames": (sum(r["budget"]["verify_frames"] for r in all_records) / n) if n else 0.0,
         "avg_fallback_frames": (sum(r["budget"]["fallback_frames"] for r in all_records) / n) if n else 0.0,
+        "direct_answer_rate": (
+            sum(1 for r in all_records if r.get("route") == "DIRECT_ANSWER") / n
+        )
+        if n
+        else 0.0,
+        "global_scan_rate": (
+            sum(1 for r in all_records if r.get("route") == "GLOBAL_SCAN") / n
+        )
+        if n
+        else 0.0,
         "stitched_verify_rate": (sum(1 for r in all_records if r.get("has_stitched_verified")) / n) if n else 0.0,
         "fallback_rate": (sum(1 for r in all_records if r.get("replan_count", 0) > 0) / n) if n else 0.0,
     }

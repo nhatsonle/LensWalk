@@ -1,0 +1,251 @@
+"""Offline smoke tests for ``eval/run_videomme_benchmark.py``."""
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from benchmarks.benchmarks import load_benchmark  # noqa: E402
+from eval.run_videomme_benchmark import (  # noqa: E402
+    ALL_TASK_TYPES,
+    compare_runs,
+    export_lenswalk_jsonl,
+    generate_report,
+    select_stratified_subset,
+)
+
+
+def _ensure_synthetic_video(dest: Path) -> None:
+    fixture = ROOT / "tests" / "fixtures" / "videos" / "mock_multi_agent.mp4"
+    if fixture.exists() and fixture.stat().st_size > 0:
+        shutil.copyfile(fixture, dest)
+        return
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=blue:s=96x64:d=10:r=2",
+        "-pix_fmt",
+        "yuv420p",
+        str(dest),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0 or not dest.exists():
+        raise RuntimeError(f"Could not generate synthetic video: {proc.stderr}")
+
+
+def _build_synthetic_rows() -> list[dict]:
+    """Build 72 synthetic Video-MME rows (12 task types x 3 durations x 2 videos) with video sharing."""
+    rows: list[dict] = []
+    # Pool of 6 shared videoIDs per duration group (short/medium/long).
+    # Each task_type picks from two videos in each duration so shared-video sampling can compact downloads.
+    q_counter = 1
+    for dur in ("short", "medium", "long"):
+        for t_idx, task_type in enumerate(ALL_TASK_TYPES):
+            for v_offset in range(2):
+                vid_num = (t_idx + v_offset) % 6
+                vid_yt = f"vid_{dur}_{vid_num}"
+                rows.append(
+                    {
+                        "video_id": f"{dur}_{vid_num:03d}",
+                        "duration": dur,
+                        "domain": "Knowledge",
+                        "sub_category": "Science",
+                        "url": f"https://www.youtube.com/watch?v={vid_yt}",
+                        "videoID": vid_yt,
+                        "question_id": f"q_{q_counter:03d}",
+                        "task_type": task_type,
+                        "question": f"Synthetic question {q_counter} for {task_type} ({dur})?",
+                        "options": ["A. Alpha", "B. Beta", "C. Gamma", "D. Delta"],
+                        "answer": ["A", "B", "C", "D"][q_counter % 4],
+                    }
+                )
+                q_counter += 1
+    return rows
+
+
+def main() -> None:
+    rows = _build_synthetic_rows()
+
+    # 1. Stratified sampling across medium + long with shared-video minimization
+    subset = select_stratified_subset(
+        rows,
+        durations=("medium", "long"),
+        per_task=2,
+        seed=42,
+        prefer_shared_videos=True,
+    )
+    assert len(subset) == 24, f"Expected 24 rows, got {len(subset)}"
+    task_counts: dict[str, int] = {}
+    dur_counts: dict[str, int] = {}
+    for r in subset:
+        assert r["duration"] in {"medium", "long"}, r
+        task_counts[r["task_type"]] = task_counts.get(r["task_type"], 0) + 1
+        dur_counts[r["duration"]] = dur_counts.get(r["duration"], 0) + 1
+    assert all(task_counts.get(t) == 2 for t in ALL_TASK_TYPES), task_counts
+    assert dur_counts["medium"] == 12 and dur_counts["long"] == 12, dur_counts
+
+    subset_no_share = select_stratified_subset(
+        rows,
+        durations=("medium", "long"),
+        per_task=2,
+        seed=42,
+        prefer_shared_videos=False,
+    )
+    vids_shared = {r["videoID"] for r in subset}
+    vids_noshare = {r["videoID"] for r in subset_no_share}
+    assert len(vids_shared) <= len(vids_noshare), (len(vids_shared), len(vids_noshare))
+    print(
+        f"[PASS] 1. Stratified subset balanced (24 questions, 12 tasks x 2) | "
+        f"unique videos shared={len(vids_shared)} <= unshared={len(vids_noshare)}"
+    )
+
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp_dir = Path(tmp_str)
+        video_dir = tmp_dir / "videos"
+        subtitle_dir = tmp_dir / "subtitles"
+        video_dir.mkdir(parents=True, exist_ok=True)
+        subtitle_dir.mkdir(parents=True, exist_ok=True)
+
+        # Create real mp4 files for all videos in subset (plus dummy .srt for first video)
+        first_vid = subset[0]["videoID"]
+        base_mp4 = tmp_dir / "_base.mp4"
+        _ensure_synthetic_video(base_mp4)
+        for vid in vids_shared:
+            shutil.copyfile(base_mp4, video_dir / f"{vid}.mp4")
+        (subtitle_dir / f"{first_vid}.srt").write_text(
+            "1\n00:00:00,000 --> 00:00:02,000\nHello Video-MME\n",
+            encoding="utf-8",
+        )
+
+        # 2. Export JSONL and verify compatibility with LensWalk's load_benchmark()
+        jsonl_path = tmp_dir / "videomme_lenswalk.jsonl"
+        exp_info = export_lenswalk_jsonl(
+            subset,
+            jsonl_path=jsonl_path,
+            video_dir=video_dir,
+            subtitle_dir=subtitle_dir,
+            include_missing_videos=False,
+        )
+        assert exp_info["written"] == 24 and exp_info["skipped_missing"] == 0, exp_info
+
+        loaded = list(
+            load_benchmark(
+                str(jsonl_path),
+                data_root=str(video_dir),
+                subtitle_root=str(subtitle_dir),
+                shuffle=False,
+            )
+        )
+        assert len(loaded) == 24, len(loaded)
+        for item in loaded:
+            assert item["duration_group"] in {"medium", "long"}, item
+            assert isinstance(item["duration"], float) and item["duration"] > 0, item
+            assert "Options:" in item["question"], item["question"]
+            assert item["golden_answer"] in {"A", "B", "C", "D"}, item
+            assert Path(item["video_path"]).exists(), item["video_path"]
+        assert any("subtitle_path" in item for item in loaded)
+        print("[PASS] 2. Exported JSONL loaded cleanly via load_benchmark() with float duration & duration_group")
+
+        # 3. Verify report generation & Multi-Agent vs Baseline comparison
+        ma_dir = tmp_dir / "ma_run"
+        bl_dir = tmp_dir / "bl_run"
+        ma_dir.mkdir()
+        bl_dir.mkdir()
+
+        routes_cycle = ["DIRECT_ANSWER", "GLOBAL_SCAN", "SINGLE_HYPOTHESIS", "MULTI_HYPOTHESIS"]
+        with (ma_dir / "all_conversations.jsonl").open("w", encoding="utf-8") as mf, (
+            bl_dir / "all_conversations.jsonl"
+        ).open("w", encoding="utf-8") as bf:
+            for idx, row in enumerate(subset):
+                rt = routes_cycle[idx % 4]
+                ma_score = 1.0 if idx % 4 != 3 else 0.0  # 18/24 = 75.00%
+                bl_score = 1.0 if idx % 2 == 0 else 0.0  # 12/24 = 50.00%
+                mf.write(
+                    json.dumps(
+                        {
+                            "index": idx,
+                            "id": row["question_id"],
+                            "question": row["question"],
+                            "golden_answer": row["answer"],
+                            "answer": row["answer"] if ma_score else "X",
+                            "route": rt,
+                            "score": ma_score,
+                            "budget": {
+                                "overview_frames": 16,
+                                "global_scan_frames": 24 if rt == "GLOBAL_SCAN" else 0,
+                                "actor_frames": 32 if "HYPOTHESIS" in rt else 0,
+                                "verify_frames": 16 if rt == "MULTI_HYPOTHESIS" else 0,
+                                "fallback_frames": 0,
+                                "total_frames_used": 16
+                                + (24 if rt == "GLOBAL_SCAN" else 0)
+                                + (32 if "HYPOTHESIS" in rt else 0)
+                                + (16 if rt == "MULTI_HYPOTHESIS" else 0),
+                            },
+                            "has_stitched_verified": rt == "MULTI_HYPOTHESIS",
+                            "replan_count": 0,
+                            "elapsed_sec": 2.0,
+                        }
+                    )
+                    + "\n"
+                )
+                # Baseline record matches infer_bench_summ_vcs.py (no id, no budget, no route)
+                bf.write(
+                    json.dumps(
+                        {
+                            "index": idx,
+                            "question": row["question"],
+                            "golden_answer": row["answer"],
+                            "answer": row["answer"] if bl_score else "X",
+                            "score": bl_score,
+                            "chat_history": [],
+                            "subject_registry": {},
+                        }
+                    )
+                    + "\n"
+                )
+
+        rep_ma = generate_report(ma_dir, jsonl_path=jsonl_path)
+        rep_bl = generate_report(bl_dir, jsonl_path=jsonl_path)
+        assert rep_ma["overall"]["accuracy"] == 75.0, rep_ma["overall"]
+        assert rep_bl["overall"]["accuracy"] == 50.0, rep_bl["overall"]
+        assert set(rep_ma["by_route"].keys()) == set(routes_cycle), rep_ma["by_route"]
+        assert set(rep_ma["by_task_type"].keys()) == set(ALL_TASK_TYPES), rep_ma["by_task_type"]
+        assert (ma_dir / "videomme_detailed_report.json").exists()
+        assert (ma_dir / "videomme_detailed_report.md").exists()
+
+        comp_path = ma_dir / "videomme_comparison.md"
+        comp_md = compare_runs(rep_ma, rep_bl, save_path=comp_path)
+        assert comp_path.exists() and "+25.00" in comp_md, comp_md
+        print("[PASS] 3. Detailed per-duration / per-task / per-route report & baseline comparison verified")
+
+    # 4. Verify CLI --help for main and all subcommands
+    for args in (
+        ["--help"],
+        ["prepare", "--help"],
+        ["run", "--help"],
+        ["report", "--help"],
+        ["all", "--help"],
+    ):
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "eval" / "run_videomme_benchmark.py"), *args],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"CLI help failed for {args}: {proc.stderr}"
+    print("[PASS] 4. CLI --help verified for root and prepare/run/report/all subcommands")
+
+
+if __name__ == "__main__":
+    main()

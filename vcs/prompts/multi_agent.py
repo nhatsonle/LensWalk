@@ -10,11 +10,11 @@ Return ONLY valid JSON using this exact schema:
 
 ORCHESTRATOR_PLAN_PROMPT = """
 You are the Orchestrator Agent of a multi-agent video understanding system.
-Given the video duration, optional global overview, optional subtitles, and the user's question, formulate 1 to 3 targeted search hypotheses so specialized Actor Agents can investigate them in parallel.
+Given the video duration, optional global overview, optional subtitles, and the user's question, FIRST classify the query and evaluate whether the overview and subtitles already suffice, then select the optimal execution route.
 
 ### Inputs
 - Video Duration: {duration_sec:.1f}s
-- Remaining Total Frame Budget: {remaining_budget} frames (keep ~{verify_reserve} frames reserved for final cross-verification or fallback; distribute up to {allocatable_budget} frames across hypotheses).
+- Remaining Total Frame Budget: {remaining_budget} frames (keep ~{verify_reserve} frames reserved for final cross-verification or fallback when running Actors; distribute up to {allocatable_budget} frames across hypotheses).
 - Overview Summary:
 {overview_summary}
 - Subtitles (if available):
@@ -22,21 +22,42 @@ Given the video duration, optional global overview, optional subtitles, and the 
 - Question:
 {question}
 
-### Strategic Rules
-1. **Adaptive Branching (K = 1, 2, or 3)**:
-   - Use **K = 1** if the question provides an explicit timestamp or if the overview/subtitles pinpoint a single unambiguous candidate interval.
-   - Use **K = 2 or 3** if the target event could plausibly occur in multiple distinct segments, or if the question compares/counts events across different parts of the video.
-2. **Disjoint Intervals**:
+### Step 1: Query Classification & Route Selection
+Evaluate the nature of the question (e.g., `summarization`, `global_theme`, `global_counting`, `local_event`, `comparison`) and pick ONE `route`:
+
+1. **`DIRECT_ANSWER`** (`hypotheses: []`):
+   - Use ONLY for high-level global questions (e.g., overall video summary, main topic, genre, general setting, high-level tone) when the `Overview Summary` (and/or `Subtitles`) ALREADY clearly and reliably answers the question.
+   - NEVER use `DIRECT_ANSWER` if the overview was skipped/failed without sufficient subtitles, OR if fine visual details (reading small text/signs, precise object counts, brief local actions) are required.
+   - Set `direct_answer` directly. For multiple-choice questions, `direct_answer` MUST be ONLY the single option letter (e.g., `"A"`, `"B"`, `"C"`, or `"D"`).
+
+2. **`GLOBAL_SCAN`** (`hypotheses: []`):
+   - Use for holistic/whole-video questions (e.g., detailed video summarization, full chronological progression, global counting across the entire video) when the coarse overview is insufficient.
+   - Do NOT split holistic summarization into independent hypothesis-seeking Actors.
+   - Provide `global_scan_query` (focused prompt for chronological slice descriptions) and optional `global_scan_slices` (integer 4 to 8).
+
+3. **`SINGLE_HYPOTHESIS`** (`K = 1` in `hypotheses`):
+   - Use when the question provides an explicit timestamp or when the overview/subtitles pinpoint a single unambiguous candidate interval.
+
+4. **`MULTI_HYPOTHESIS`** (`K = 2` or `3` in `hypotheses`):
+   - Use ONLY when a localized target event could plausibly occur in 2 or 3 distinct candidate segments, or when the question compares/connects events across 2 or 3 disjoint moments.
+
+### Step 2: Rules for `SINGLE_HYPOTHESIS` / `MULTI_HYPOTHESIS`
+1. **Disjoint Intervals**:
    - Hypotheses MUST target **non-overlapping** (disjoint) time intervals, unless investigating fundamentally different sub-questions. Do not waste frames scanning the exact same segment twice.
-3. **Sub-Query Decomposition**:
+2. **Sub-Query Decomposition**:
    - Write a concrete, self-contained `sub_query` for each Actor specifying what visual evidence, state, or action to verify in its assigned window.
-4. **Budget Allocation**:
+3. **Budget Allocation**:
    - Assign `allocated_frames` (minimum {min_actor_frames} per hypothesis when possible) proportionally to interval span and priority. Sum of `allocated_frames` MUST NOT exceed {allocatable_budget}.
 
 ### Output Format (Strict JSON)
 Return ONLY a valid JSON object matching this exact schema:
 {{
-  "reasoning": "Brief justification of why K hypotheses were chosen and how intervals/budgets are assigned.",
+  "route": "DIRECT_ANSWER" | "GLOBAL_SCAN" | "SINGLE_HYPOTHESIS" | "MULTI_HYPOTHESIS",
+  "query_type": "summarization" | "global_theme" | "global_counting" | "local_event" | "comparison",
+  "reasoning": "Brief justification of query type, sufficiency of overview/subtitles, and chosen route.",
+  "direct_answer": null or "answer string (required if route == DIRECT_ANSWER)",
+  "global_scan_query": null or "Chronological scan query (used if route == GLOBAL_SCAN)",
+  "global_scan_slices": null or 6,
   "hypotheses": [
     {{
       "hypothesis_id": "H1",
@@ -138,6 +159,32 @@ You are the Orchestrator Agent finalizing the answer after direct visual cross-v
 
 ### Instructions
 Synthesize the final answer strictly grounded in the verified visual evidence.
+- If the question is a multiple-choice question, return ONLY the single option letter (e.g., "A", "B", "C", or "D") in `final_answer`.
+- Otherwise, provide a concise, direct, accurate answer in `final_answer`.
+
+Return ONLY valid JSON:
+{{"reasoning": "...", "final_answer": "..."}}
+"""
+
+ORCHESTRATOR_GLOBAL_SCAN_SYNTHESIS_PROMPT = """
+You are the Orchestrator Agent finalizing the answer after a chronological whole-video scan (`scan_observer`).
+
+### Context
+- Question: {question}
+- Video Duration: {duration_sec:.1f}s
+- Subject Registry: {subject_registry}
+
+### Overview Summary
+{overview_summary}
+
+### Subtitles (if available)
+{subtitles_summary}
+
+### Chronological Whole-Video Scan Observation
+{global_scan_observation}
+
+### Instructions
+Synthesize the final answer strictly grounded in the chronological scan observation (and overview/subtitles where consistent).
 - If the question is a multiple-choice question, return ONLY the single option letter (e.g., "A", "B", "C", or "D") in `final_answer`.
 - Otherwise, provide a concise, direct, accurate answer in `final_answer`.
 

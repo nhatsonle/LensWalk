@@ -195,6 +195,7 @@ class SharedVideoState:
     duration_sec: float
     total_frame_budget: int
     overview_frames: int = 0
+    global_scan_frames: int = 0
     actor_frames: int = 0
     verify_frames: int = 0
     fallback_frames: int = 0
@@ -216,7 +217,13 @@ class SharedVideoState:
 
     @property
     def used_frames(self) -> int:
-        return self.overview_frames + self.actor_frames + self.verify_frames + self.fallback_frames
+        return (
+            self.overview_frames
+            + self.global_scan_frames
+            + self.actor_frames
+            + self.verify_frames
+            + self.fallback_frames
+        )
 
     @property
     def remaining_budget(self) -> int:
@@ -236,6 +243,8 @@ class SharedVideoState:
             n = max(0, int(frames))
             if phase == "overview":
                 self.overview_frames += n
+            elif phase == "global_scan":
+                self.global_scan_frames += n
             elif phase == "actor":
                 self.actor_frames += n
             elif phase == "verify":
@@ -272,6 +281,7 @@ class SharedVideoState:
         return {
             "total_frame_budget": self.total_frame_budget,
             "overview_frames": self.overview_frames,
+            "global_scan_frames": self.global_scan_frames,
             "actor_frames": self.actor_frames,
             "verify_frames": self.verify_frames,
             "fallback_frames": self.fallback_frames,

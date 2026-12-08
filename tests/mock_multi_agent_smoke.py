@@ -133,8 +133,36 @@ class ScenarioFakeCompletions:
                     ]
                 )
 
+            if "chronological whole-video scan" in joined:
+                return SimpleNamespace(
+                    choices=[
+                        SimpleNamespace(
+                            message=_CompatMessage(
+                                content=json.dumps({"reasoning": "Synthesized from global scan.", "final_answer": "C"})
+                            )
+                        )
+                    ]
+                )
+
             if "Orchestrator Agent of a multi-agent video understanding system" in joined:
-                if self.scenario == "explicit_ts":
+                if self.scenario in {"direct_answer", "direct_answer_guardrail"}:
+                    plan = {
+                        "route": "DIRECT_ANSWER",
+                        "query_type": "summarization",
+                        "reasoning": "High-level summarization question answered directly from overview.",
+                        "direct_answer": "A",
+                        "hypotheses": [],
+                    }
+                elif self.scenario == "global_scan":
+                    plan = {
+                        "route": "GLOBAL_SCAN",
+                        "query_type": "detailed_summarization",
+                        "reasoning": "Detailed chronological summary requires whole-video scan.",
+                        "global_scan_query": "Summarize each slice chronologically.",
+                        "global_scan_slices": 3,
+                        "hypotheses": [],
+                    }
+                elif self.scenario == "explicit_ts":
                     plan = {
                         "reasoning": "Explicit timestamp given; use K=1 hypothesis.",
                         "hypotheses": [
@@ -250,7 +278,7 @@ class ScenarioFakeClient:
         self.chat = SimpleNamespace(completions=ScenarioFakeCompletions(scenario))
 
 
-def _run_scenario(scenario: str, question: str) -> dict:
+def _run_scenario(scenario: str, question: str, force_overview: bool | None = None) -> dict:
     fake_client = ScenarioFakeClient(scenario)
     import vcs.function.base_observer as base_observer
 
@@ -277,7 +305,13 @@ def _run_scenario(scenario: str, question: str) -> dict:
         max_replans=1,
         conditional_overview=True,
     )
-    return coord.run(question=question, video_path=str(VIDEO_PATH), duration_sec=30.0, session_id=scenario)
+    return coord.run(
+        question=question,
+        video_path=str(VIDEO_PATH),
+        duration_sec=30.0,
+        session_id=scenario,
+        force_overview=force_overview,
+    )
 
 
 def main() -> None:
@@ -288,12 +322,14 @@ def main() -> None:
     # Case 1: Explicit timestamp skips overview and finishes directly
     out1 = _run_scenario("explicit_ts", "At 0:05, what color is shown?\n(A) Blue\n(B) Red")
     assert out1["overview_skipped_reason"] == "explicit_timestamp", out1
+    assert out1["route"] == "SINGLE_HYPOTHESIS", out1
     assert out1["budget"]["overview_frames"] == 0, out1["budget"]
     assert out1["final_answer"] == "A", out1
     print("[PASS] Case 1 (Explicit timestamp -> conditional overview skip -> FINISH)")
 
     # Case 2: Multi-hypothesis -> Stitched Verify -> final answer B
     out2 = _run_scenario("stitched_verify", "Compare the color at the beginning and end.\n(A) Same\n(B) Different")
+    assert out2["route"] == "MULTI_HYPOTHESIS", out2
     assert out2["budget"]["overview_frames"] > 0, out2["budget"]
     assert out2["has_stitched_verified"] is True, out2
     assert out2["budget"]["verify_frames"] > 0, out2["budget"]
@@ -307,6 +343,41 @@ def main() -> None:
     assert any(r["status"] == "NOT_FOUND" and r["candidate_answer"] is None for r in out3["actor_reports"]), out3
     assert out3["final_answer"] == "A", out3
     print("[PASS] Case 3 (NOT_FOUND anti-bias -> FALLBACK_REPLAN on uncovered gap -> FINISH)")
+
+    # Case 4: High-level summarization -> DIRECT_ANSWER early exit from Overview
+    out4 = _run_scenario("direct_answer", "What is the main topic of this video?\n(A) Color transition\n(B) Cooking")
+    assert out4["route"] == "DIRECT_ANSWER", out4
+    assert out4["budget"]["overview_frames"] > 0, out4["budget"]
+    assert out4["budget"]["actor_frames"] == 0, out4["budget"]
+    assert out4["budget"]["global_scan_frames"] == 0, out4["budget"]
+    assert out4["actor_reports"] == [], out4["actor_reports"]
+    assert out4["final_answer"] == "A", out4
+    print("[PASS] Case 4 (Summarization -> Overview -> DIRECT_ANSWER early exit)")
+
+    # Case 5: Detailed chronological summary -> GLOBAL_SCAN (no hypothesis splitting)
+    out5 = _run_scenario(
+        "global_scan",
+        "Summarize the chronological progression in detail.\n(A) Static\n(B) Fades out\n(C) Blue then green",
+    )
+    assert out5["route"] == "GLOBAL_SCAN", out5
+    assert out5["budget"]["overview_frames"] > 0, out5["budget"]
+    assert out5["budget"]["global_scan_frames"] > 0, out5["budget"]
+    assert out5["budget"]["actor_frames"] == 0, out5["budget"]
+    assert out5["actor_reports"] == [], out5["actor_reports"]
+    assert bool(out5["global_scan_observation"]) is True, out5
+    assert out5["final_answer"] == "C", out5
+    print("[PASS] Case 5 (Detailed summary -> GLOBAL_SCAN -> Chronological synthesis)")
+
+    # Case 6: Guardrail rejects DIRECT_ANSWER when overview was disabled and no subtitles exist
+    out6 = _run_scenario(
+        "direct_answer_guardrail",
+        "What is the main topic of this video?\n(A) Color transition\n(B) Cooking",
+        force_overview=False,
+    )
+    assert out6["overview_skipped_reason"] == "disabled", out6
+    assert out6["route"] != "DIRECT_ANSWER", out6
+    assert out6["budget"]["global_scan_frames"] + out6["budget"]["actor_frames"] > 0, out6["budget"]
+    print("[PASS] Case 6 (Guardrail rejects ungrounded DIRECT_ANSWER -> fallback to visual scan)")
 
     # Verify CLI runner end-to-end import + single-video invocation with monkeypatched build_llm_client
     import eval.infer_bench_multi_agent as runner_mod
