@@ -153,7 +153,7 @@ def main():
     mllm = os.getenv("MLLM_BACKEND")
     run_dir_name = (
         f"run_lods/{bench_label}_{_short_model_name(args.model_name_or_path)}"
-        f"_maxturn{args.max_turns}_s{args.data_start}_e{args.data_end}_{RUN_START_TIME}_{mllm}_maxscan{args.max_scan_calls}"
+        f"_maxturn{args.max_turns}_s{args.data_start}_e{args.data_end}_{RUN_START_TIME}_{_short_model_name(mllm)}_maxscan{args.max_scan_calls}"
         f"_limitScan{int(bool(args.limit_scan_calls))}"
     )
     if args.custom_name:
@@ -209,7 +209,11 @@ def main():
     system_prompt = _resolve_prompt(args.system_prompt_ref, max_calls=args.max_turns)
     usr_prompt_format = _resolve_prompt(args.usr_prompt_format_ref)
 
-    client = OpenAI(api_key=openai_api_key, base_url=openai_api_base)
+    client = OpenAI(
+        api_key=openai_api_key,
+        base_url=openai_api_base,
+        timeout=float(os.getenv("LENSWALK_LLM_TIMEOUT", "240")),
+    )
 
     def _json_stringify(obj: Any) -> str:
         try:

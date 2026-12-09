@@ -686,21 +686,24 @@ def _detect_new_run_dir(parent: Path, before: set[Path]) -> Path:
     after = {p.resolve() for p in parent.iterdir() if p.is_dir()}
     diff = sorted(after - before, key=lambda p: p.stat().st_mtime)
     if diff:
-        return diff[-1]
-    all_dirs = sorted(after, key=lambda p: p.stat().st_mtime)
-    if not all_dirs:
-        raise FileNotFoundError(f"No run directories found under: {parent}")
-    return all_dirs[-1]
+        candidate = diff[-1]
+    else:
+        all_dirs = sorted(after, key=lambda p: p.stat().st_mtime)
+        if not all_dirs:
+            raise FileNotFoundError(f"No run directories found under: {parent}")
+        candidate = all_dirs[-1]
+    if not (candidate / "all_conversations.jsonl").exists():
+        nested = sorted(
+            candidate.rglob("all_conversations.jsonl"),
+            key=lambda p: p.stat().st_mtime,
+        )
+        if nested:
+            return nested[-1].parent
+    return candidate
 
 
-def run_single_mode(args: argparse.Namespace, which: str) -> Path:
-    """Invoke either ``infer_bench_multi_agent.py`` or ``infer_bench_summ_vcs.py``."""
-    env = _build_subprocess_env()
-    if getattr(args, "mllm_backend", ""):
-        env["MLLM_BACKEND"] = args.mllm_backend
-    elif not env.get("MLLM_BACKEND"):
-        env["MLLM_BACKEND"] = args.model_name_or_path
-
+def build_mode_command(args: argparse.Namespace, which: str) -> List[str]:
+    """Build the subprocess command for ``multi_agent`` or ``baseline`` inference."""
     jsonl_path = Path(args.jsonl_path).resolve()
     video_dir = Path(args.video_dir).resolve()
     subtitle_dir = Path(args.subtitle_dir).resolve()
@@ -708,8 +711,6 @@ def run_single_mode(args: argparse.Namespace, which: str) -> Path:
     custom_name = args.custom_name or "videomme"
 
     if which == "multi_agent":
-        runs_parent = output_dir / "run_multi_agent"
-        before = _snapshot_subdirs(runs_parent)
         cmd: List[str] = [
             sys.executable,
             "-u",
@@ -746,8 +747,6 @@ def run_single_mode(args: argparse.Namespace, which: str) -> Path:
             str(bool(args.subject_registry)),
             "--tool_call_strict_schema",
             str(bool(args.tool_call_strict_schema)),
-            "--batch_size",
-            str(max(1, int(args.workers))),
             "--workers",
             str(args.workers),
             "--max_actor_workers",
@@ -761,25 +760,18 @@ def run_single_mode(args: argparse.Namespace, which: str) -> Path:
             "--custom_name",
             f"{custom_name}_ma" if args.mode == "both" else custom_name,
         ]
-        if args.actor_model:
+        if getattr(args, "actor_model", ""):
             cmd.extend(["--actor_model", str(args.actor_model)])
-        if args.mllm_backend:
+        if getattr(args, "mllm_backend", ""):
             cmd.extend(["--mllm_backend", str(args.mllm_backend)])
-        if args.resume and args.resume_log_path:
+        if getattr(args, "resume", False) and getattr(args, "resume_log_path", ""):
             cmd.extend(["--resume", "True", "--resume_log_path", str(args.resume_log_path)])
-        if args.verbose:
+        if getattr(args, "verbose", False):
             cmd.append("--verbose")
-
-        print(f"[Run: multi_agent] {' '.join(cmd)}", flush=True)
-        subprocess.run(cmd, cwd=str(REPO_ROOT), env=env, check=True)
-        if args.resume and args.resume_log_path:
-            return Path(args.resume_log_path).resolve()
-        return _detect_new_run_dir(runs_parent, before)
+        return cmd
 
     if which == "baseline":
-        runs_parent = REPO_ROOT / "results" / "run_lods"
-        before = _snapshot_subdirs(runs_parent)
-        cmd = [
+        return [
             sys.executable,
             "-u",
             str(REPO_ROOT / "eval" / "infer_bench_summ_vcs.py"),
@@ -816,6 +808,35 @@ def run_single_mode(args: argparse.Namespace, which: str) -> Path:
             "--custom_name",
             f"{custom_name}_baseline" if args.mode == "both" else custom_name,
         ]
+
+    raise ValueError(f"Unsupported run mode: {which}")
+
+
+def run_single_mode(args: argparse.Namespace, which: str) -> Path:
+    """Invoke either ``infer_bench_multi_agent.py`` or ``infer_bench_summ_vcs.py``."""
+    env = _build_subprocess_env()
+    if getattr(args, "mllm_backend", ""):
+        env["MLLM_BACKEND"] = args.mllm_backend
+    elif not env.get("MLLM_BACKEND"):
+        env["MLLM_BACKEND"] = args.model_name_or_path
+    if getattr(args, "llm_backend", "auto") != "auto":
+        env["LENSWALK_LLM_BACKEND"] = str(args.llm_backend)
+
+    output_dir = Path(args.output_dir).resolve()
+    cmd = build_mode_command(args, which)
+
+    if which == "multi_agent":
+        runs_parent = output_dir / "run_multi_agent"
+        before = _snapshot_subdirs(runs_parent)
+        print(f"[Run: multi_agent] {' '.join(cmd)}", flush=True)
+        subprocess.run(cmd, cwd=str(REPO_ROOT), env=env, check=True)
+        if args.resume and args.resume_log_path:
+            return Path(args.resume_log_path).resolve()
+        return _detect_new_run_dir(runs_parent, before)
+
+    if which == "baseline":
+        runs_parent = REPO_ROOT / "results" / "run_lods"
+        before = _snapshot_subdirs(runs_parent)
         print(f"[Run: baseline] {' '.join(cmd)}", flush=True)
         subprocess.run(cmd, cwd=str(REPO_ROOT), env=env, check=True)
         return _detect_new_run_dir(runs_parent, before)

@@ -1,6 +1,7 @@
 """Offline smoke tests for ``eval/run_videomme_benchmark.py``."""
 from __future__ import annotations
 
+import ast
 import io
 import json
 import shutil
@@ -15,9 +16,12 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from benchmarks.benchmarks import load_benchmark  # noqa: E402
+from eval.infer_bench_multi_agent import build_arg_parser as build_ma_arg_parser  # noqa: E402
 from eval.run_videomme_benchmark import (  # noqa: E402
     ALL_TASK_TYPES,
     RemoteRangeFile,
+    build_arg_parser as build_videomme_arg_parser,
+    build_mode_command,
     compare_runs,
     export_lenswalk_jsonl,
     generate_report,
@@ -280,6 +284,56 @@ def main() -> None:
         extracted = zf.read("data/sample_vid.mp4")
     assert extracted == sample_payload, "Extracted payload mismatch via BufferedReader(RemoteRangeFile)"
     print("[PASS] 5. RemoteRangeFile.readinto() works inside io.BufferedReader + zipfile.ZipFile")
+
+    # 6. Validate generated CLI commands against multi_agent and baseline parsers
+    run_args = build_videomme_arg_parser().parse_args(
+        [
+            "run",
+            "--mode",
+            "both",
+            "--model_name_or_path",
+            "Qwen/Qwen3-VL-8B-Instruct",
+            "--mllm_backend",
+            "Qwen/Qwen3-VL-8B-Instruct",
+            "--llm_backend",
+            "openai",
+            "--tool_call_strict_schema",
+            "False",
+            "--workers",
+            "1",
+            "--max_actor_workers",
+            "1",
+            "--verbose",
+        ]
+    )
+    ma_cmd = build_mode_command(run_args, "multi_agent")
+    ma_parsed = build_ma_arg_parser().parse_args(ma_cmd[3:])
+    assert ma_parsed.workers == 1 and ma_parsed.llm_backend == "openai", ma_parsed
+
+    bl_cmd = build_mode_command(run_args, "baseline")
+    bl_tree = ast.parse((ROOT / "eval" / "infer_bench_summ_vcs.py").read_text(encoding="utf-8"))
+    script_args_cls = next(
+        node for node in bl_tree.body if isinstance(node, ast.ClassDef) and node.name == "ScriptArgs"
+    )
+    valid_bl_flags = {
+        stmt.target.id
+        for stmt in script_args_cls.body
+        if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name)
+    }
+    bl_flags = [tok[2:] for tok in bl_cmd[3:] if tok.startswith("--")]
+    unknown_bl = [f for f in bl_flags if f not in valid_bl_flags]
+    assert not unknown_bl, f"Unknown baseline flags: {unknown_bl}"
+    try:
+        from eval.infer_bench_summ_vcs import ScriptArgs  # type: ignore
+        from transformers import HfArgumentParser  # type: ignore
+
+        (bl_parsed,) = HfArgumentParser(ScriptArgs).parse_args_into_dataclasses(
+            args=bl_cmd[3:], look_for_args_file=False
+        )
+        assert bl_parsed.workers == 1 and bl_parsed.batch_size == 1, bl_parsed
+    except ImportError:
+        pass
+    print("[PASS] 6. Generated CLI commands validated against multi_agent and baseline parsers")
 
 
 if __name__ == "__main__":
