@@ -104,12 +104,16 @@ class ActorRunner:
         model_name: str,
         max_turns: int = 10,
         scan_min_span_sec: float = 60.0,
+        scan_budget_ratio: float = 0.55,
+        min_focus_reserve_frames: int = 8,
     ) -> None:
         self.dispatcher = dispatcher
         self.llm_client = llm_client
         self.model_name = model_name
         self.max_turns = max(1, int(max_turns))
         self.scan_min_span_sec = float(scan_min_span_sec)
+        self.scan_budget_ratio = max(0.1, min(1.0, float(scan_budget_ratio)))
+        self.min_focus_reserve_frames = max(0, int(min_focus_reserve_frames))
 
     def run(
         self,
@@ -168,6 +172,7 @@ class ActorRunner:
         ]
 
         allow_scan = span >= self.scan_min_span_sec and allocated >= 16
+        scan_calls_made = 0
         state.log(
             f"[Actor {hypothesis.hypothesis_id}] Start window=[{h_start:.1f}s-{h_end:.1f}s] "
             f"budget={allocated} frames | sub_query={hypothesis.sub_query}"
@@ -191,7 +196,7 @@ class ActorRunner:
                 )
             else:
                 allowed_tools = {"dynamic_focus", "submit_report"}
-                if allow_scan:
+                if allow_scan and scan_calls_made == 0:
                     allowed_tools.add("scan_observer")
 
             tool_schemas = self.dispatcher.get_tool_schemas(allowed_tools)
@@ -289,6 +294,29 @@ class ActorRunner:
                 obs_text = ""
                 payload: Optional[Dict[str, Any]] = None
 
+                call_budget_cap: Optional[int] = (
+                    remaining_actor_budget if tool_name.lower() != "submit_report" else None
+                )
+                if (
+                    tool_name.lower() == "scan_observer"
+                    and turn < self.max_turns - 2
+                    and remaining_actor_budget >= 2 * self.min_focus_reserve_frames
+                ):
+                    scan_cap = max(
+                        8,
+                        min(
+                            remaining_actor_budget - self.min_focus_reserve_frames,
+                            int(round(allocated * self.scan_budget_ratio)),
+                        ),
+                    )
+                    call_budget_cap = min(remaining_actor_budget, scan_cap)
+                    if call_budget_cap < remaining_actor_budget:
+                        state.log(
+                            f"[Actor {hypothesis.hypothesis_id} | Turn {turn + 1}/{self.max_turns}] "
+                            f"Capping scan_observer to {call_budget_cap}/{remaining_actor_budget} frames "
+                            f"to reserve budget for dynamic_focus"
+                        )
+
                 try:
                     state.log(
                         f"[Actor {hypothesis.hypothesis_id} | Turn {turn + 1}/{self.max_turns}] "
@@ -300,7 +328,7 @@ class ActorRunner:
                         subtitles=subtitles,
                         duration_sec=duration_sec,
                         allowed_interval=(h_start, h_end),
-                        max_budget_cap=remaining_actor_budget if tool_name.lower() != "submit_report" else None,
+                        max_budget_cap=call_budget_cap,
                     )
                     obs_text, payload = _extract_payload_and_text(raw_res)
                 except ReportSubmittedException as submitted:
@@ -349,6 +377,9 @@ class ActorRunner:
                 else:
                     subject_updates = {}
 
+                if err_msg is None and frames_used > 0 and tool_name.lower() == "scan_observer":
+                    scan_calls_made += 1
+
                 state.log(
                     f"[Actor {hypothesis.hypothesis_id} | Turn {turn + 1}/{self.max_turns}] "
                     f"Done {tool_name} in {t1 - t0:.1f}s | frames={frames_used} "
@@ -375,15 +406,30 @@ class ActorRunner:
                     },
                 )
                 observations_seen.append(obs_text)
+                rem_after = max(0, allocated - actor_used_frames)
+                if (
+                    tool_name.lower() == "scan_observer"
+                    and err_msg is None
+                    and rem_after > 0
+                    and turn < self.max_turns - 2
+                ):
+                    budget_status_msg = (
+                        f"[Actor Budget Status: used {actor_used_frames}/{allocated} frames | "
+                        f"remaining: {rem_after} frames. Now call dynamic_focus "
+                        f'(use detail_level="high" for text/signs/counting/fine actions) '
+                        "on the most promising narrow sub-interval before calling submit_report.]"
+                    )
+                else:
+                    budget_status_msg = (
+                        f"[Actor Budget Status: used {actor_used_frames}/{allocated} frames | "
+                        f"remaining: {rem_after} frames]"
+                    )
                 chat_history.append(
                     {
                         "role": "tool",
                         "tool_call_id": tc_id,
                         "name": tool_name,
-                        "content": (
-                            f"{obs_text}\n\n"
-                            f"[Actor Budget Status: used {actor_used_frames}/{allocated} frames]"
-                        ),
+                        "content": f"{obs_text}\n\n{budget_status_msg}",
                     }
                 )
 

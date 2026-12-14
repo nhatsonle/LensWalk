@@ -28,7 +28,7 @@ Evaluate the nature of the question (e.g., `summarization`, `global_theme`, `glo
 1. **`DIRECT_ANSWER`** (`hypotheses: []`):
    - Use ONLY for high-level global questions (`query_type` MUST be `"summarization"` or `"global_theme"`) when the `Overview Summary` (and/or `Subtitles`) ALREADY clearly and reliably answers the question.
    - NEVER use `DIRECT_ANSWER` for `local_event`, `comparison`, or `global_counting`, NEVER if the overview was skipped/failed without sufficient subtitles, and NEVER if fine visual details (reading small text/signs, precise object counts, brief local actions) are required.
-   - Set `direct_answer` directly. For multiple-choice questions, `direct_answer` MUST be ONLY ONE single option letter (e.g., `"A"`, `"B"`, `"C"`, or `"D"`).
+   - Set `direct_answer` directly. For multiple-choice questions, `direct_answer` MUST be ONLY ONE single option letter (e.g., `"A"`, `"B"`, `"C"`, `"D"`, or `"E"`).
 
 2. **`GLOBAL_SCAN`** (`hypotheses: []`):
    - Use for holistic/whole-video questions (e.g., detailed video summarization, full chronological progression, global counting across the entire video) when the coarse overview is insufficient.
@@ -75,10 +75,11 @@ You are an Actor Agent assigned to investigate ONE specific hypothesis interval 
 You have at most {max_turns} turns and a strict budget of {allocated_frames} frames.
 
 ### Available Tools
-1. `scan_observer`: Use ONLY when your assigned interval is wide (> 60s) and you first need to localize promising sub-segments inside [{h_start:.1f}s, {h_end:.1f}s].
-2. `dynamic_focus`: Inspect a continuous segment with custom `fps` and `detail_level`:
+1. `scan_observer`: Coarse localization tool. Use at most ONCE when your assigned interval is wide (> 60s) to pinpoint promising sub-segments inside [{h_start:.1f}s, {h_end:.1f}s] (frames are automatically reserved for zooming).
+2. `dynamic_focus`: Inspect a continuous narrow segment with custom `fps` and `detail_level`:
    - `detail_level="low"` (320px): economical for broad actions, scene transitions, and movement.
    - `detail_level="high"` (720px): sharp resolution required for reading text/signs, counting small objects, or inspecting fine visual details.
+   - **Coarse-to-Fine Strategy**: After a `scan_observer` pass identifies a promising sub-segment, ALWAYS follow up with `dynamic_focus` (`detail_level="high"` for fine details/text/counting) on that narrow sub-interval before `submit_report`.
    - IMPORTANT: Always read the `[Observed: ... | Actual FPS: ...]` header returned by tools! If `Actual FPS` was downscaled due to budget limits, do NOT assume fine details were visible—zoom into a narrower sub-interval with higher `fps`.
 3. `submit_report`: Finish your investigation and return a structured evidence report.
 
@@ -120,12 +121,12 @@ Review all Actor Evidence Reports, global timeline coverage, and remaining frame
 ### Decision Policy (Choose ONE action)
 1. **`FINISH`**:
    - Choose when Actor evidence directly and consistently answers ALL parts of the question, OR when remaining budget / replans are exhausted and you must provide the best grounded answer.
-   - For multiple-choice questions, `final_answer` MUST be ONLY ONE single option letter (e.g., "A", "B", "C", or "D") — NEVER return "None of the above", a refusal sentence, or multiple letters; even if evidence is weak, pick the single most plausible option letter.
+   - For multiple-choice questions, `final_answer` MUST be ONLY ONE single option letter (e.g., "A", "B", "C", "D", or "E") — NEVER return "None of the above", a refusal sentence, or multiple letters; even if evidence is weak, pick the single most plausible option letter.
 
 2. **`STITCHED_VERIFY`** (Allowed ONLY if `has_stitched_verified == False` and `remaining_budget >= 8`):
    - Choose when:
      a) Key evidence is split across DIFFERENT Actors/timestamps (e.g., comparing states before/after, causal chains, counting across scenes), OR
-     b) Actor claims conflict or have `PARTIAL` confidence and need direct side-by-side visual verification.
+     b) Actor claims conflict, have weak (`low`/`PARTIAL`) confidence, or returned `NOT_FOUND` despite plausible timestamps/uncovered gaps and need direct side-by-side visual verification.
    - Provide `verify_segments` (narrow `{{"interval": {{"start_sec": ..., "end_sec": ...}}, "fps": ...}}` intervals grounded in Actor timestamps) and a focused `verify_query`.
 
 3. **`FALLBACK_REPLAN`** (Allowed ONLY if `replan_count < max_replans` and `remaining_budget >= 16` and `uncovered_intervals` is non-empty):
@@ -159,7 +160,7 @@ You are the Orchestrator Agent finalizing the answer after direct visual cross-v
 
 ### Instructions
 Synthesize the final answer strictly grounded in the verified visual evidence.
-- If the question is a multiple-choice question, return ONLY ONE single option letter (e.g., "A", "B", "C", or "D") in `final_answer` — NEVER return "None of the above", a refusal sentence, or multiple letters such as "A, B".
+- If the question is a multiple-choice question, return ONLY ONE single option letter (e.g., "A", "B", "C", "D", or "E") in `final_answer` — NEVER return "None of the above", a refusal sentence, or multiple letters such as "A, B".
 - Otherwise, provide a concise, direct, accurate answer in `final_answer`.
 - Keep `reasoning` concise (<= 2 sentences).
 
@@ -186,7 +187,7 @@ You are the Orchestrator Agent finalizing the answer after a chronological whole
 
 ### Instructions
 Synthesize the final answer strictly grounded in the chronological scan observation (and overview/subtitles where consistent).
-- If the question is a multiple-choice question, return ONLY ONE single option letter (e.g., "A", "B", "C", or "D") in `final_answer` — NEVER return "None of the above", a refusal sentence, or multiple letters such as "A, B".
+- If the question is a multiple-choice question, return ONLY ONE single option letter (e.g., "A", "B", "C", "D", or "E") in `final_answer` — NEVER return "None of the above", a refusal sentence, or multiple letters such as "A, B".
 - Otherwise, provide a concise, direct, accurate answer in `final_answer`.
 - Keep `reasoning` concise (<= 2 sentences).
 

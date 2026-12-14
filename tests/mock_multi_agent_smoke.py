@@ -125,6 +125,12 @@ class ScenarioFakeCompletions:
                         "final_answer": "None of the above",
                         "reasoning": "The evidence is ambiguous so none of the options are directly confirmed.",
                     }
+                elif self.scenario == "auto_stitched_guardrail":
+                    payload = {
+                        "action": "FINISH",
+                        "final_answer": "A",
+                        "reasoning": "Model attempted premature FINISH even though Actors returned NOT_FOUND.",
+                    }
                 else:
                     payload = {
                         "action": "FINISH",
@@ -183,9 +189,24 @@ class ScenarioFakeCompletions:
                         "global_scan_slices": 3,
                         "hypotheses": [],
                     }
-                elif self.scenario == "explicit_ts":
+                elif self.scenario == "coarse_to_fine":
                     plan = {
-                        "reasoning": "Explicit timestamp given; use K=1 hypothesis.",
+                        "route": "SINGLE_HYPOTHESIS",
+                        "query_type": "local_event",
+                        "reasoning": "Wide window [0, 30s] requires scan then dynamic_focus.",
+                        "hypotheses": [
+                            {
+                                "hypothesis_id": "H1",
+                                "interval": {"start_sec": 0.0, "end_sec": 30.0},
+                                "sub_query": "Scan whole window then inspect green region closely.",
+                                "rationale": "Wide candidate region.",
+                                "allocated_frames": 48,
+                            }
+                        ],
+                    }
+                elif self.scenario in {"explicit_ts", "auto_stitched_guardrail"}:
+                    plan = {
+                        "reasoning": "Single region hypothesis for testing.",
                         "hypotheses": [
                             {
                                 "hypothesis_id": "H1",
@@ -235,7 +256,67 @@ class ScenarioFakeCompletions:
         turn = self.actor_turn_counts.get(hid, 0) + 1
         self.actor_turn_counts[hid] = turn
 
-        if turn == 1:
+        if self.scenario == "coarse_to_fine":
+            if turn == 1:
+                tool_names = [
+                    (t.get("function", {}) or {}).get("name")
+                    for t in (tools or [])
+                    if isinstance(t, dict)
+                ]
+                assert "scan_observer" in tool_names, tool_names
+                tc = _CompatToolCall(
+                    f"call_scan_{hid}_{turn}",
+                    "scan_observer",
+                    json.dumps(
+                        {
+                            "global_interval": {"start_sec": 0.0, "end_sec": 30.0},
+                            "num_slices": 3,
+                            "query": "Locate promising region.",
+                            "fps": 2.0,
+                            "max_total_frames": 48,
+                        }
+                    ),
+                )
+                return SimpleNamespace(choices=[SimpleNamespace(message=_CompatMessage(tool_calls=[tc]))])
+            if turn == 2:
+                tool_names = [
+                    (t.get("function", {}) or {}).get("name")
+                    for t in (tools or [])
+                    if isinstance(t, dict)
+                ]
+                assert "scan_observer" not in tool_names, f"scan_observer should be disabled on Turn 2: {tool_names}"
+                tc = _CompatToolCall(
+                    f"call_df_{hid}_{turn}",
+                    "dynamic_focus",
+                    json.dumps(
+                        {
+                            "interval": {"start_sec": 16.0, "end_sec": 22.0},
+                            "query": "Zoom in at high detail.",
+                            "fps": 1.0,
+                            "detail_level": "high",
+                            "max_total_frames": 6,
+                        }
+                    ),
+                )
+                return SimpleNamespace(choices=[SimpleNamespace(message=_CompatMessage(tool_calls=[tc]))])
+
+        if self.scenario == "auto_stitched_guardrail" and turn == 1:
+            tc = _CompatToolCall(
+                f"call_df_{hid}_{turn}",
+                "dynamic_focus",
+                json.dumps(
+                    {
+                        "interval": {"start_sec": 0.0, "end_sec": 6.0},
+                        "query": "Check start region.",
+                        "fps": 1.0,
+                        "detail_level": "high",
+                        "max_total_frames": 4,
+                    }
+                ),
+            )
+            return SimpleNamespace(choices=[SimpleNamespace(message=_CompatMessage(tool_calls=[tc]))])
+
+        if self.scenario != "coarse_to_fine" and turn == 1:
             start_s, end_s = (10.0, 16.0) if hid.startswith("F") else ((22.0, 28.0) if hid == "H2" else (0.0, 6.0))
             tc = _CompatToolCall(
                 f"call_df_{hid}_{turn}",
@@ -252,13 +333,19 @@ class ScenarioFakeCompletions:
             )
             return SimpleNamespace(choices=[SimpleNamespace(message=_CompatMessage(tool_calls=[tc]))])
 
-        # Turn 2: submit_report
-        if self.scenario == "fallback_replan" and not hid.startswith("F"):
+        # Turn 2+: submit_report
+        if (self.scenario == "fallback_replan" and not hid.startswith("F")) or self.scenario == "auto_stitched_guardrail":
             report_args = {
                 "status": "NOT_FOUND",
                 "candidate_answer": None,
                 "confidence": "low",
-                "evidences": [],
+                "evidences": [
+                    {
+                        "interval": {"start_sec": 0.0, "end_sec": 6.0},
+                        "visual_fact": "Checked early region without finding target.",
+                        "relevance": "partial",
+                    }
+                ],
                 "uncertainties": "No target object seen in this interval.",
             }
         elif self.scenario == "stitched_verify":
@@ -299,7 +386,12 @@ class ScenarioFakeClient:
         self.chat = SimpleNamespace(completions=ScenarioFakeCompletions(scenario))
 
 
-def _run_scenario(scenario: str, question: str, force_overview: bool | None = None) -> dict:
+def _run_scenario(
+    scenario: str,
+    question: str,
+    force_overview: bool | None = None,
+    scan_min_span_sec: float = 60.0,
+) -> dict:
     fake_client = ScenarioFakeClient(scenario)
     import vcs.function.base_observer as base_observer
 
@@ -326,6 +418,7 @@ def _run_scenario(scenario: str, question: str, force_overview: bool | None = No
         max_replans=1,
         conditional_overview=True,
     )
+    coord.actor_runner.scan_min_span_sec = float(scan_min_span_sec)
     return coord.run(
         question=question,
         video_path=str(VIDEO_PATH),
@@ -445,6 +538,41 @@ def main() -> None:
     )
     assert out9["final_answer"] == "B", out9
     print("[PASS] Case 9 (MCQ coercion converts non-letter refusal into single option letter)")
+
+    # Case 10: Coarse-to-fine scan_observer cap preserves budget for Turn-2 dynamic_focus
+    out10 = _run_scenario(
+        "coarse_to_fine",
+        "Find the exact color transition in this video.\n(A) Blue to green\n(B) Red to yellow",
+        scan_min_span_sec=10.0,
+    )
+    actor_logs10 = [l for l in out10["tool_call_logs"] if l.get("phase") == "actor"]
+    scan_logs10 = [l for l in actor_logs10 if l.get("tool_name") == "scan_observer"]
+    df_logs10 = [l for l in actor_logs10 if l.get("tool_name") == "dynamic_focus"]
+    assert len(scan_logs10) == 1, actor_logs10
+    assert 0 < scan_logs10[0]["frames_used"] <= round(48 * 0.55), scan_logs10[0]
+    assert len(df_logs10) == 1 and df_logs10[0]["frames_used"] > 0, df_logs10
+    print("[PASS] Case 10 (Actor scan_observer cap reserves budget for Turn-2 dynamic_focus)")
+
+    # Case 11: Zero-length interval auto-padding in VCSDispatcher._clip_interval
+    from vcs.vcs_dispatcher import CallContext
+    disp_pad = VCSDispatcher(agent_tool_call="return", strict_call=False)
+    ctx_pad = CallContext(video_path=str(VIDEO_PATH), subtitles=None, duration_sec=30.0, min_span_sec=1e-6)
+    assert disp_pad._clip_interval({"start_sec": 15.0, "end_sec": 15.0}, ctx_pad) == {"start_sec": 13.0, "end_sec": 17.0}
+    assert disp_pad._clip_interval({"start_sec": 0.0, "end_sec": 0.0}, ctx_pad) == {"start_sec": 0.0, "end_sec": 4.0}
+    assert disp_pad._clip_interval({"start_sec": 30.0, "end_sec": 30.0}, ctx_pad) == {"start_sec": 26.0, "end_sec": 30.0}
+    assert disp_pad._clip_interval({"start_sec": 50.0, "end_sec": 60.0}, ctx_pad) is None
+    print("[PASS] Case 11 (Zero-length interval auto-padding & out-of-bounds rejection)")
+
+    # Case 12: Guardrail auto-triggers STITCHED_VERIFY when Actors are weak/NOT_FOUND
+    out12 = _run_scenario(
+        "auto_stitched_guardrail",
+        "At 0:05, what color appears?\n(A) Blue\n(B) Green",
+    )
+    assert out12["has_stitched_verified"] is True, out12
+    assert out12["budget"]["verify_frames"] > 0, out12["budget"]
+    assert any(d.get("action") == "STITCHED_VERIFY_GUARDRAIL" for d in out12["decision_trace"]), out12["decision_trace"]
+    assert out12["final_answer"] == "B", out12
+    print("[PASS] Case 12 (Orchestrator guardrail auto-triggers STITCHED_VERIFY on NOT_FOUND)")
 
     # Verify CLI runner end-to-end import + single-video invocation with monkeypatched build_llm_client
     import eval.infer_bench_multi_agent as runner_mod

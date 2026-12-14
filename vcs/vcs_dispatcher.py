@@ -516,6 +516,14 @@ class VCSDispatcher(ToolDispatcher):
                 return None
             return {"start_sec": s, "end_sec": e}
 
+        if abs(e - s) < ctx.min_span_sec and lo <= s <= hi and (hi - lo) >= ctx.min_span_sec:
+            target_span = min(4.0, hi - lo)
+            half_pad = target_span / 2.0
+            s = max(lo, s - half_pad)
+            e = min(hi, s + target_span)
+            if e - s < target_span:
+                s = max(lo, e - target_span)
+
         s = max(lo, min(s, hi))
         e = max(lo, min(e, hi))
         if e - s < ctx.min_span_sec:

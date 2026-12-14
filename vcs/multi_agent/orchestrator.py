@@ -580,6 +580,91 @@ class MultiAgentCoordinator:
         )
         return decision, raw_text
 
+    def _should_auto_stitched_verify(self, state: SharedVideoState) -> Tuple[bool, str]:
+        """Decide whether Synthesis FINISH should be upgraded to STITCHED_VERIFY."""
+        if state.has_stitched_verified or state.remaining_budget < 8 or not state.actor_reports:
+            return False, ""
+        has_high_found = any(
+            r.status == "FOUND" and r.confidence == "high"
+            for r in state.actor_reports
+        )
+        answers = {
+            str(r.candidate_answer).strip().upper()
+            for r in state.actor_reports
+            if r.status != "NOT_FOUND" and r.candidate_answer and str(r.candidate_answer).strip()
+        }
+        if len(answers) >= 2:
+            return True, "conflicting_actor_answers"
+        if not has_high_found:
+            return True, "no_high_confidence_found"
+        return False, ""
+
+    def _build_auto_verify_segments(
+        self,
+        state: SharedVideoState,
+        max_segments: int = 3,
+    ) -> List[VerifySegmentSpec]:
+        """Build up to ``max_segments`` focused verify windows from Actor evidences/coverage."""
+        dur = max(0.0, float(state.duration_sec))
+        if dur <= 0.0:
+            return []
+
+        min_win = min(6.0, dur)
+        max_win = min(20.0, dur)
+
+        def _focus_window(start_s: float, end_s: float) -> Optional[TimeInterval]:
+            s = max(0.0, min(float(start_s), dur))
+            e = max(0.0, min(float(end_s), dur))
+            if e < s:
+                s, e = e, s
+            span = e - s
+            target_span = min(max_win, max(min_win, span))
+            center = (s + e) / 2.0
+            win_s = max(0.0, center - target_span / 2.0)
+            win_e = min(dur, win_s + target_span)
+            if win_e - win_s < target_span:
+                win_s = max(0.0, win_e - target_span)
+            if win_e <= win_s:
+                return None
+            return TimeInterval(start_sec=round(win_s, 2), end_sec=round(win_e, 2))
+
+        raw_candidates: List[Tuple[float, float]] = []
+        ordered_reports = sorted(
+            state.actor_reports,
+            key=lambda r: 0 if r.status != "NOT_FOUND" else 1,
+        )
+        for rep in ordered_reports:
+            for ev in rep.evidences:
+                if ev.relevance in {"direct", "partial"}:
+                    raw_candidates.append((ev.interval.start_sec, ev.interval.end_sec))
+
+        if len(raw_candidates) < 2:
+            uncovered = sorted(
+                state.get_uncovered_intervals(min_span=10.0),
+                key=lambda iv: iv.end_sec - iv.start_sec,
+                reverse=True,
+            )
+            for iv in uncovered[:2]:
+                raw_candidates.append((iv.start_sec, iv.end_sec))
+
+        if not raw_candidates:
+            for iv in state.get_covered_intervals()[:2]:
+                raw_candidates.append((iv.start_sec, iv.end_sec))
+
+        selected: List[TimeInterval] = []
+        for s_raw, e_raw in raw_candidates:
+            win = _focus_window(s_raw, e_raw)
+            if win is None:
+                continue
+            mid = (win.start_sec + win.end_sec) / 2.0
+            if any(prev.start_sec <= mid <= prev.end_sec for prev in selected):
+                continue
+            selected.append(win)
+            if len(selected) >= max_segments:
+                break
+
+        return [VerifySegmentSpec(interval=itv, fps=1.0) for itv in selected]
+
     def _run_stitched_verify(
         self,
         *,
@@ -589,6 +674,7 @@ class MultiAgentCoordinator:
         subtitles: Any,
         state: SharedVideoState,
         session_id: Any,
+        max_verify_frames: Optional[int] = None,
     ) -> Tuple[str, str]:
         """Run final ``stitched_observer`` verification and finalize the answer."""
         state.has_stitched_verified = True
@@ -600,7 +686,8 @@ class MultiAgentCoordinator:
             for seg in (decision.verify_segments or [])
         ]
         verify_query = decision.verify_query or question
-        verify_cap = max(8, min(state.remaining_budget, 64))
+        cap_limit = 64 if max_verify_frames is None else max(8, int(max_verify_frames))
+        verify_cap = max(8, min(state.remaining_budget, cap_limit))
 
         t0 = time.time()
         err_msg: Optional[str] = None
@@ -998,6 +1085,43 @@ class MultiAgentCoordinator:
                     )
                     state.log(f"[Phase 2: Stitched Verify] Completed | verify_frames={state.verify_frames}")
                     break
+
+                # Guardrail: automatically upgrade FINISH to STITCHED_VERIFY on weak/conflicting Actors
+                if decision.action == "FINISH":
+                    should_verify, verify_reason = self._should_auto_stitched_verify(state)
+                    if should_verify:
+                        auto_segs = self._build_auto_verify_segments(state)
+                        if auto_segs:
+                            state.log(
+                                f"[Phase 2: Guardrail] Upgrading FINISH -> STITCHED_VERIFY "
+                                f"(reason={verify_reason}, remaining_budget={state.remaining_budget})"
+                            )
+                            auto_decision = CoordinatorDecision(
+                                action="STITCHED_VERIFY",
+                                reasoning=f"Guardrail auto-triggered stitched verification ({verify_reason}).",
+                                verify_segments=auto_segs,
+                                verify_query=question,
+                            )
+                            decision_trace.append(
+                                {
+                                    "action": "STITCHED_VERIFY_GUARDRAIL",
+                                    "reasoning": auto_decision.reasoning,
+                                    "raw": "",
+                                }
+                            )
+                            final_answer, stitched_observation = self._run_stitched_verify(
+                                decision=auto_decision,
+                                question=question,
+                                video_path=video_path,
+                                subtitles=subtitles,
+                                state=state,
+                                session_id=session_id,
+                                max_verify_frames=max(16, self.verify_reserve_frames),
+                            )
+                            state.log(
+                                f"[Phase 2: Stitched Verify] Completed | verify_frames={state.verify_frames}"
+                            )
+                            break
 
                 # FINISH (or fallback when guardrails prevent extra actions)
                 if decision.final_answer is not None and str(decision.final_answer).strip():
