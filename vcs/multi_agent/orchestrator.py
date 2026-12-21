@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from threading import Lock
 from typing import Any, Dict, List, Optional, Tuple
@@ -25,7 +27,12 @@ from ..prompts.multi_agent import (
 )
 from ..utils import probe_video_metadata
 from ..vcs_dispatcher import VCSDispatcher
-from .actor import ActorRunner, _extract_payload_and_text, _extract_subject_updates
+from .actor import (
+    ActorRunner,
+    _extract_payload_and_text,
+    _extract_subject_updates,
+    _extract_token_usage_from_payload,
+)
 from .state import (
     SharedVideoState,
     call_chat_with_retry,
@@ -61,23 +68,173 @@ def _detect_mcq_options(question: str) -> List[str]:
     return []
 
 
-def _format_subtitles_for_planner(subtitles: Any, max_chars: int = 8000) -> str:
+_BM25_STOPWORDS = {
+    "a", "an", "and", "are", "as", "at", "be", "been", "being", "but", "by",
+    "can", "could", "did", "do", "does", "for", "from", "had", "has", "have",
+    "he", "her", "here", "him", "his", "how", "in", "into", "is", "it", "its",
+    "just", "may", "me", "more", "most", "my", "no", "not", "of", "on", "only",
+    "options", "or", "other", "our", "out", "over", "said", "she", "should",
+    "so", "some", "such", "than", "that", "the", "their", "them", "then",
+    "there", "these", "they", "this", "those", "to", "too", "under", "up",
+    "us", "very", "was", "we", "were", "what", "when", "where", "which",
+    "while", "who", "whom", "why", "will", "with", "would", "you", "your",
+}
+
+
+def _sub_time_to_sec(val: Any) -> Optional[float]:
+    if val is None or val == "":
+        return None
+    if isinstance(val, (int, float)):
+        return float(val)
+    s_val = str(val).strip()
+    if not s_val:
+        return None
+    try:
+        if ":" not in s_val:
+            return float(s_val)
+        parts = s_val.replace(",", ".").split(":")
+        if len(parts) == 3:
+            return int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
+        if len(parts) == 2:
+            return int(parts[0]) * 60 + float(parts[1])
+        return float(s_val)
+    except Exception:
+        return None
+
+
+def _tokenize_bm25(text: str) -> List[str]:
+    if not text:
+        return []
+    tokens = re.findall(r"[a-z0-9]+", text.lower())
+    return [t for t in tokens if len(t) >= 2 and t not in _BM25_STOPWORDS]
+
+
+def _format_subtitles_for_planner(
+    subtitles: Any,
+    question: str = "",
+    max_chars: int = 6000,
+) -> str:
+    """Format subtitles for planner/baseline context, using BM25 window retrieval when long."""
     if not subtitles:
         return "No subtitles provided."
-    lines: List[str] = []
+
+    entries: List[Tuple[float, float, str]] = []
     for row in subtitles:
         if not isinstance(row, dict):
             continue
-        s = row.get("start", row.get("start_time", ""))
-        e = row.get("end", row.get("end_time", ""))
-        txt = row.get("line", row.get("subtitle", row.get("text", ""))) or ""
-        txt = str(txt).strip()
-        if txt:
-            lines.append(f"[{s}-{e}] {txt}")
-    joined = "\n".join(lines)
-    if len(joined) > max_chars:
-        return joined[:max_chars] + "\n...[subtitles truncated]..."
-    return joined or "No subtitles provided."
+        raw_s = row.get("start", row.get("start_time"))
+        raw_e = row.get("end", row.get("end_time"))
+        s_sec = _sub_time_to_sec(raw_s)
+        e_sec = _sub_time_to_sec(raw_e)
+        txt = str(row.get("line", row.get("subtitle", row.get("text", ""))) or "").strip()
+        if not txt:
+            continue
+        if s_sec is None:
+            s_sec = entries[-1][1] if entries else 0.0
+        if e_sec is None or e_sec < s_sec:
+            e_sec = s_sec
+        entries.append((s_sec, e_sec, txt))
+
+    if not entries:
+        return "No subtitles provided."
+
+    formatted_lines = [f"[{s:.1f}-{e:.1f}] {txt}" for s, e, txt in entries]
+    joined = "\n".join(formatted_lines)
+    if len(joined) <= max_chars:
+        return joined
+
+    # Group consecutive subtitle rows into ~25s / max-6-line timestamped windows.
+    windows: List[Tuple[float, float, str]] = []
+    buf: List[str] = []
+    win_s = entries[0][0]
+    win_e = entries[0][1]
+    for s, e, txt in entries:
+        if buf and (len(buf) >= 6 or (e - win_s) > 25.0):
+            windows.append((win_s, win_e, f"[{win_s:.1f}-{win_e:.1f}] " + " ".join(buf)))
+            buf = []
+            win_s = s
+        buf.append(txt)
+        win_e = max(win_e, e)
+    if buf:
+        windows.append((win_s, win_e, f"[{win_s:.1f}-{win_e:.1f}] " + " ".join(buf)))
+
+    n_win = len(windows)
+    total_end = entries[-1][1]
+    q_tokens = _tokenize_bm25(question)
+    budget = max(400, int(max_chars) - 150)
+
+    selected_indices: List[int] = []
+    if q_tokens and n_win > 0:
+        doc_tokens = [_tokenize_bm25(w[2]) for w in windows]
+        doc_lens = [len(dt) for dt in doc_tokens]
+        avgdl = (sum(doc_lens) / n_win) if n_win else 1.0
+        avgdl = max(1.0, avgdl)
+        df: Counter[str] = Counter()
+        for dt in doc_tokens:
+            for tok in set(dt):
+                df[tok] += 1
+        k1, b = 1.5, 0.75
+        scores: List[float] = []
+        for idx, dt in enumerate(doc_tokens):
+            tf = Counter(dt)
+            dl = doc_lens[idx]
+            sc = 0.0
+            for qt in q_tokens:
+                freq = tf.get(qt, 0)
+                if freq <= 0:
+                    continue
+                idf = math.log(1.0 + (n_win - df[qt] + 0.5) / (df[qt] + 0.5))
+                denom = freq + k1 * (1.0 - b + b * (dl / avgdl))
+                sc += idf * ((freq * (k1 + 1.0)) / denom)
+            scores.append(sc)
+    else:
+        scores = [0.0] * n_win
+
+    max_score = max(scores) if scores else 0.0
+    used_chars = 0
+    chosen_set: set[int] = set()
+
+    def _try_add(idx: int) -> bool:
+        nonlocal used_chars
+        if idx in chosen_set or idx < 0 or idx >= n_win:
+            return False
+        w_text = windows[idx][2]
+        cost = len(w_text) + (1 if chosen_set else 0)
+        if used_chars + cost > budget and chosen_set:
+            return False
+        chosen_set.add(idx)
+        used_chars += cost
+        return True
+
+    # Always keep start & end anchor windows if they fit cleanly.
+    _try_add(0)
+    if n_win > 1:
+        _try_add(n_win - 1)
+
+    if max_score > 0.0:
+        ranked = sorted(range(n_win), key=lambda i: (scores[i], -i), reverse=True)
+        for idx in ranked:
+            if scores[idx] <= 0.0:
+                break
+            _try_add(idx)
+    else:
+        # Uniformly sample across the full video timeline when no query keywords match.
+        target_count = max(3, min(n_win, budget // 180))
+        if target_count > 0:
+            step = (n_win - 1) / max(1, target_count - 1) if target_count > 1 else 0.0
+            for k in range(target_count):
+                _try_add(int(round(k * step)))
+
+    selected_indices = sorted(chosen_set)
+    header = (
+        f"[BM25 retrieved {len(selected_indices)}/{n_win} query-relevant subtitle windows "
+        f"across full video (0.0s-{total_end:.1f}s):]"
+    )
+    body = "\n".join(windows[i][2] for i in selected_indices)
+    out = f"{header}\n{body}"
+    if len(out) > max_chars:
+        out = out[:max_chars] + "..."
+    return out
 
 
 def _deduplicate_overlapping_hypotheses(
@@ -165,6 +322,12 @@ class MultiAgentCoordinator:
         conditional_overview: bool = True,
         max_actor_workers: int = 3,
         verbose: bool = False,
+        enable_routing: bool = True,
+        enable_parallel_actors: bool = True,
+        enable_dynamic_focus: bool = True,
+        enable_stitched_verify: bool = True,
+        enable_auto_stitched_verify: bool = True,
+        enable_overview_cache: bool = True,
     ) -> None:
         self.dispatcher = dispatcher
         self.llm_client = llm_client
@@ -177,7 +340,13 @@ class MultiAgentCoordinator:
         self.max_actor_turns = int(max_actor_turns)
         self.max_replans = int(max_replans)
         self.conditional_overview = bool(conditional_overview)
-        self.max_actor_workers = max(1, int(max_actor_workers))
+        self.enable_routing = bool(enable_routing)
+        self.enable_parallel_actors = bool(enable_parallel_actors)
+        self.enable_dynamic_focus = bool(enable_dynamic_focus)
+        self.enable_stitched_verify = bool(enable_stitched_verify)
+        self.enable_auto_stitched_verify = bool(enable_auto_stitched_verify)
+        self.enable_overview_cache = bool(enable_overview_cache)
+        self.max_actor_workers = max(1, int(max_actor_workers)) if self.enable_parallel_actors else 1
         self.verbose = bool(verbose)
         self._overview_cache: Dict[Tuple[str, int], Tuple[str, int]] = {}
         self._overview_cache_lock = Lock()
@@ -187,6 +356,7 @@ class MultiAgentCoordinator:
             llm_client=self.llm_client,
             model_name=self.actor_model,
             max_turns=self.max_actor_turns,
+            enable_dynamic_focus=self.enable_dynamic_focus,
         )
 
     def _run_conditional_overview(
@@ -207,8 +377,10 @@ class MultiAgentCoordinator:
             return "Overview skipped to preserve frame budget for focused inspection.", "insufficient_budget"
 
         cache_key = (os.path.abspath(video_path), int(self.overview_frames))
-        with self._overview_cache_lock:
-            cached = self._overview_cache.get(cache_key)
+        cached = None
+        if self.enable_overview_cache:
+            with self._overview_cache_lock:
+                cached = self._overview_cache.get(cache_key)
         if cached is not None:
             cached_text, cached_frames = cached
             state.record_usage(
@@ -216,6 +388,7 @@ class MultiAgentCoordinator:
                 frames=cached_frames,
                 coverage=[],
                 mark_covered=False,
+                cached=True,
                 log_entry={
                     "session_id": session_id,
                     "phase": "overview",
@@ -235,6 +408,7 @@ class MultiAgentCoordinator:
         err_msg: Optional[str] = None
         frames_used = 0
         overview_text = "Overview unavailable."
+        overview_usage: Optional[Dict[str, int]] = None
         try:
             res = self.dispatcher.call_tool(
                 {"name": "overview_observer", "arguments": {"num_frames": self.overview_frames}},
@@ -246,12 +420,13 @@ class MultiAgentCoordinator:
             overview_text = obs_text
             if isinstance(payload, dict):
                 frames_used = int((payload.get("used_budget") or {}).get("sampled_frames_count") or 0)
+                overview_usage = _extract_token_usage_from_payload(payload)
         except Exception as exc:
             err_msg = str(exc) or repr(exc)
             overview_text = f"Overview failed: {err_msg}"
             state.log(f"[Phase 0: Overview] ERROR: {err_msg}")
 
-        if err_msg is None and frames_used > 0:
+        if self.enable_overview_cache and err_msg is None and frames_used > 0:
             with self._overview_cache_lock:
                 self._overview_cache[cache_key] = (overview_text, frames_used)
 
@@ -262,6 +437,7 @@ class MultiAgentCoordinator:
             frames=frames_used,
             coverage=[],
             mark_covered=False,
+            token_usage=overview_usage,
             log_entry={
                 "session_id": session_id,
                 "phase": "overview",
@@ -294,7 +470,7 @@ class MultiAgentCoordinator:
             verify_reserve=reserve,
             allocatable_budget=allocatable,
             overview_summary=overview_text,
-            subtitles_summary=_format_subtitles_for_planner(subtitles),
+            subtitles_summary=_format_subtitles_for_planner(subtitles, question=question),
             question=question,
             min_actor_frames=min(self.min_actor_frames, allocatable),
         )
@@ -305,8 +481,51 @@ class MultiAgentCoordinator:
             messages=messages,
             response_format={"type": "json_object"},
         )
+        state.record_llm_usage(resp)
         raw_content = getattr(resp.choices[0].message, "content", "") or ""
         parsed = extract_json_object(raw_content)
+
+        def _is_valid_plan(obj: Any) -> bool:
+            if not isinstance(obj, dict):
+                return False
+            has_route = bool(str(obj.get("route") or "").strip())
+            has_hyps = isinstance(obj.get("hypotheses"), list) and len(obj.get("hypotheses") or []) > 0
+            return has_route or has_hyps
+
+        if not _is_valid_plan(parsed):
+            state.log("[Phase 1: Planner] Invalid JSON plan; retrying with compact JSON repair prompt...")
+            repair_messages = messages + [
+                {"role": "assistant", "content": raw_content[:1000]},
+                {
+                    "role": "user",
+                    "content": (
+                        "Your previous reply was not a valid JSON plan. "
+                        "Return ONLY a valid JSON object with keys: "
+                        "`route`, `query_type`, `direct_answer`, `global_scan_query`, "
+                        "`global_scan_slices`, `reasoning`, `hypotheses`. No markdown or commentary."
+                    ),
+                },
+            ]
+            try:
+                retry_resp = call_chat_with_retry(
+                    self.llm_client,
+                    model=self.orchestrator_model,
+                    messages=repair_messages,
+                    response_format={"type": "json_object"},
+                    temperature=0.0,
+                    max_tokens=512,
+                )
+                state.record_llm_usage(retry_resp)
+                retry_content = getattr(retry_resp.choices[0].message, "content", "") or ""
+                retry_parsed = extract_json_object(retry_content)
+                if _is_valid_plan(retry_parsed):
+                    parsed = retry_parsed
+                    raw_content = retry_content
+                else:
+                    state.plan_parse_failed = True
+            except Exception as exc:
+                state.log(f"[Phase 1: Planner] JSON repair retry failed: {exc}")
+                state.plan_parse_failed = True
 
         hypotheses: List[Hypothesis] = []
         reasoning = ""
@@ -350,6 +569,10 @@ class MultiAgentCoordinator:
 
         hypotheses = _deduplicate_overlapping_hypotheses(hypotheses, state.duration_sec)
         has_scan_tool = bool(self.dispatcher.get_tool_schemas({"scan_observer"}))
+
+        if not self.enable_routing:
+            # Ablation w/o Query-Aware Routing: bypass DIRECT_ANSWER and GLOBAL_SCAN.
+            raw_route = "MULTI_HYPOTHESIS"
 
         if raw_route == "DIRECT_ANSWER":
             has_visual_or_text_context = (overview_skipped_reason is None) or bool(subtitles)
@@ -411,6 +634,19 @@ class MultiAgentCoordinator:
                     interval=TimeInterval(start_sec=0.0, end_sec=round(state.duration_sec, 2)),
                     sub_query=question,
                     rationale="Fallback full-video hypothesis when plan parsing returned no valid intervals.",
+                    allocated_frames=allocatable,
+                )
+            ]
+        if not self.enable_parallel_actors and len(hypotheses) > 1:
+            # Ablation w/o Parallel Bounded Actors: collapse to one sequential actor over combined span.
+            min_s = min(h.interval.start_sec for h in hypotheses)
+            max_e = max(h.interval.end_sec for h in hypotheses)
+            hypotheses = [
+                Hypothesis(
+                    hypothesis_id="H1",
+                    interval=TimeInterval(start_sec=round(min_s, 2), end_sec=round(max_e, 2)),
+                    sub_query=question,
+                    rationale="Collapsed single-actor window (ablation: parallel actors disabled).",
                     allocated_frames=allocatable,
                 )
             ]
@@ -526,6 +762,7 @@ class MultiAgentCoordinator:
             messages=[{"role": "user", "content": prompt}],
             response_format={"type": "json_object"},
         )
+        state.record_llm_usage(resp)
         raw_text = getattr(resp.choices[0].message, "content", "") or ""
         parsed = extract_json_object(raw_text) or {}
 
@@ -581,7 +818,9 @@ class MultiAgentCoordinator:
         return decision, raw_text
 
     def _should_auto_stitched_verify(self, state: SharedVideoState) -> Tuple[bool, str]:
-        """Decide whether Synthesis FINISH should be upgraded to STITCHED_VERIFY."""
+        """Upgrade FINISH -> STITCHED_VERIFY only on conflicting or weak/partial Actor evidence."""
+        if not self.enable_stitched_verify or not self.enable_auto_stitched_verify:
+            return False, ""
         if state.has_stitched_verified or state.remaining_budget < 8 or not state.actor_reports:
             return False, ""
         has_high_found = any(
@@ -595,8 +834,14 @@ class MultiAgentCoordinator:
         }
         if len(answers) >= 2:
             return True, "conflicting_actor_answers"
-        if not has_high_found:
-            return True, "no_high_confidence_found"
+        if has_high_found:
+            return False, ""
+        has_partial_or_weak_found = any(
+            r.status in {"FOUND", "PARTIAL"} for r in state.actor_reports
+        )
+        if has_partial_or_weak_found:
+            return True, "weak_or_partial_actor_evidence"
+        # Skip blind stitched verification when all Actors returned NOT_FOUND.
         return False, ""
 
     def _build_auto_verify_segments(
@@ -712,12 +957,14 @@ class MultiAgentCoordinator:
             stitched_obs_text = obs_text
             cov: List[TimeInterval] = []
             subject_updates: Dict[str, Any] = {}
+            tool_usage: Optional[Dict[str, int]] = None
             if isinstance(payload, dict):
                 frames_used = int((payload.get("used_budget") or {}).get("sampled_frames_count") or 0)
                 for cv_item in payload.get("coverage") or []:
                     if isinstance(cv_item, dict):
                         cov.append(TimeInterval(**cv_item))
                 subject_updates = _extract_subject_updates(payload)
+                tool_usage = _extract_token_usage_from_payload(payload)
             t1 = time.time()
             state.record_usage(
                 phase="verify",
@@ -725,6 +972,7 @@ class MultiAgentCoordinator:
                 coverage=cov,
                 mark_covered=True,
                 subject_updates=subject_updates,
+                token_usage=tool_usage,
                 log_entry={
                     "session_id": session_id,
                     "phase": "verify",
@@ -768,6 +1016,7 @@ class MultiAgentCoordinator:
             messages=[{"role": "user", "content": post_prompt}],
             response_format={"type": "json_object"},
         )
+        state.record_llm_usage(resp)
         raw_text = getattr(resp.choices[0].message, "content", "") or ""
         parsed = extract_json_object(raw_text) or {}
         final_answer = str(parsed.get("final_answer") or raw_text).strip()
@@ -820,12 +1069,14 @@ class MultiAgentCoordinator:
             scan_obs_text = obs_text
             cov: List[TimeInterval] = []
             subject_updates: Dict[str, Any] = {}
+            tool_usage: Optional[Dict[str, int]] = None
             if isinstance(payload, dict):
                 frames_used = int((payload.get("used_budget") or {}).get("sampled_frames_count") or 0)
                 for cv_item in payload.get("coverage") or []:
                     if isinstance(cv_item, dict):
                         cov.append(TimeInterval(**cv_item))
                 subject_updates = _extract_subject_updates(payload)
+                tool_usage = _extract_token_usage_from_payload(payload)
             t1 = time.time()
             state.record_usage(
                 phase="global_scan",
@@ -833,6 +1084,7 @@ class MultiAgentCoordinator:
                 coverage=cov,
                 mark_covered=True,
                 subject_updates=subject_updates,
+                token_usage=tool_usage,
                 log_entry={
                     "session_id": session_id,
                     "phase": "global_scan",
@@ -880,7 +1132,7 @@ class MultiAgentCoordinator:
             question=question,
             duration_sec=state.duration_sec,
             overview_summary=overview_text,
-            subtitles_summary=_format_subtitles_for_planner(subtitles),
+            subtitles_summary=_format_subtitles_for_planner(subtitles, question=question),
             global_scan_observation=scan_obs_text,
             subject_registry=json.dumps(state.subject_registry.subject_registry, ensure_ascii=False),
         )
@@ -890,6 +1142,7 @@ class MultiAgentCoordinator:
             messages=[{"role": "user", "content": synth_prompt}],
             response_format={"type": "json_object"},
         )
+        state.record_llm_usage(resp)
         raw_text = getattr(resp.choices[0].message, "content", "") or ""
         parsed = extract_json_object(raw_text) or {}
         final_answer = str(parsed.get("final_answer") or raw_text).strip()
@@ -1065,7 +1318,8 @@ class MultiAgentCoordinator:
                             continue
 
                 if (
-                    decision.action == "STITCHED_VERIFY"
+                    self.enable_stitched_verify
+                    and decision.action == "STITCHED_VERIFY"
                     and not state.has_stitched_verified
                     and state.remaining_budget >= 8
                     and decision.verify_segments
@@ -1142,11 +1396,13 @@ class MultiAgentCoordinator:
             question=question,
             raw_answer=raw_final,
             reasoning=(decision_trace[-1].get("reasoning", "") if decision_trace else ""),
+            state=state,
         )
         return {
             "final_answer": coerced_answer,
             "route": plan.route,
             "query_type": plan.query_type,
+            "plan_parse_failed": state.plan_parse_failed,
             "overview_skipped_reason": overview_skip_reason,
             "overview_text": overview_text,
             "plan": plan.model_dump(),
@@ -1157,6 +1413,7 @@ class MultiAgentCoordinator:
             "stitched_observation": stitched_observation,
             "global_scan_observation": global_scan_observation,
             "budget": state.budget_breakdown(),
+            "usage": state.usage_breakdown(),
             "covered_intervals": [iv.model_dump() for iv in state.get_covered_intervals()],
             "replan_count": state.replan_count,
             "has_stitched_verified": state.has_stitched_verified,
@@ -1170,6 +1427,7 @@ class MultiAgentCoordinator:
         question: str,
         raw_answer: str,
         reasoning: str = "",
+        state: Optional[SharedVideoState] = None,
     ) -> str:
         """Ensure multiple-choice questions always yield a single valid option letter."""
         opts = _detect_mcq_options(question)
@@ -1213,6 +1471,8 @@ class MultiAgentCoordinator:
                 max_tokens=16,
                 max_retries=2,
             )
+            if state is not None:
+                state.record_llm_usage(resp)
             reply = (getattr(resp.choices[0].message, "content", "") or "").strip()
             for ch in re.findall(r"\b([A-E])\b", reply.upper()):
                 if ch in allowed:

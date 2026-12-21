@@ -973,10 +973,17 @@ def _cmd_prepare(args: argparse.Namespace) -> Path:
 def _cmd_run(args: argparse.Namespace) -> Tuple[Optional[Path], Optional[Path]]:
     ma_dir: Optional[Path] = None
     bl_dir: Optional[Path] = None
-    if args.mode in {"multi_agent", "both"}:
+    extra_dirs: List[Path] = []
+    if args.mode in {"uniform", "all"}:
+        extra_dirs.append(run_single_mode(args, "uniform"))
+    if args.mode in {"videoseek", "all"}:
+        extra_dirs.append(run_single_mode(args, "videoseek"))
+    if args.mode in {"multi_agent", "both", "all"}:
         ma_dir = run_single_mode(args, "multi_agent")
-    if args.mode in {"baseline", "both"}:
+    if args.mode in {"baseline", "both", "all"}:
         bl_dir = run_single_mode(args, "baseline")
+    if ma_dir is None and bl_dir is None and extra_dirs:
+        return extra_dirs[0], None
     return ma_dir, bl_dir
 
 

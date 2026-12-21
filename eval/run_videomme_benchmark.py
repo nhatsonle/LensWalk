@@ -766,6 +766,98 @@ def build_mode_command(args: argparse.Namespace, which: str) -> List[str]:
             cmd.extend(["--mllm_backend", str(args.mllm_backend)])
         if getattr(args, "resume", False) and getattr(args, "resume_log_path", ""):
             cmd.extend(["--resume", "True", "--resume_log_path", str(args.resume_log_path)])
+        for flag in (
+            "enable_routing",
+            "enable_parallel_actors",
+            "enable_dynamic_focus",
+            "enable_stitched_verify",
+            "enable_auto_stitched_verify",
+            "enable_overview_cache",
+        ):
+            if hasattr(args, flag):
+                cmd.extend([f"--{flag}", str(bool(getattr(args, flag)))])
+        if getattr(args, "verbose", False):
+            cmd.append("--verbose")
+        return cmd
+
+    if which == "uniform":
+        cmd = [
+            sys.executable,
+            "-u",
+            str(REPO_ROOT / "eval" / "infer_uniform_baseline.py"),
+            "--bench_name",
+            str(jsonl_path),
+            "--video_root",
+            str(video_dir),
+            "--subtitle_root",
+            str(subtitle_dir),
+            "--use_subtitle",
+            str(bool(args.use_subtitle)),
+            "--model_name_or_path",
+            str(args.model_name_or_path),
+            "--llm_backend",
+            str(args.llm_backend),
+            "--num_frames",
+            str(getattr(args, "uniform_frames", 64)),
+            "--max_edge_length",
+            str(getattr(args, "uniform_max_edge", 320)),
+            "--data_start",
+            str(args.data_start),
+            "--data_end",
+            str(args.data_end),
+            "--workers",
+            str(args.workers),
+            "--output_dir",
+            str(output_dir),
+            "--custom_name",
+            f"{custom_name}_uniform" if args.mode in {"both", "all"} else custom_name,
+        ]
+        if getattr(args, "resume", False) and getattr(args, "resume_log_path", ""):
+            cmd.extend(["--resume", "True", "--resume_log_path", str(args.resume_log_path)])
+        if getattr(args, "verbose", False):
+            cmd.append("--verbose")
+        return cmd
+
+    if which == "videoseek":
+        cmd = [
+            sys.executable,
+            "-u",
+            str(REPO_ROOT / "eval" / "infer_videoseek_baseline.py"),
+            "--tool_config",
+            str(getattr(args, "videoseek_tool_config", "tool_configs/videoseek.yaml")),
+            "--bench_name",
+            str(jsonl_path),
+            "--video_root",
+            str(video_dir),
+            "--subtitle_root",
+            str(subtitle_dir),
+            "--use_subtitle",
+            str(bool(args.use_subtitle)),
+            "--model_name_or_path",
+            str(args.model_name_or_path),
+            "--llm_backend",
+            str(args.llm_backend),
+            "--alpha",
+            str(getattr(args, "videoseek_alpha", 2)),
+            "--max_turns",
+            str(getattr(args, "videoseek_max_turns", 10)),
+            "--tool_call_strict_schema",
+            str(bool(args.tool_call_strict_schema)),
+            "--data_start",
+            str(args.data_start),
+            "--data_end",
+            str(args.data_end),
+            "--workers",
+            str(args.workers),
+            "--output_dir",
+            str(output_dir),
+            "--custom_name",
+            f"{custom_name}_videoseek" if args.mode in {"both", "all"} else custom_name,
+        ]
+        if getattr(args, "mllm_backend", ""):
+            cmd.extend(["--mllm_backend", str(args.mllm_backend)])
+        if getattr(args, "resume", False) and getattr(args, "resume_log_path", ""):
+            cmd.extend(["--resume", "True", "--resume_log_path", str(args.resume_log_path)])
         if getattr(args, "verbose", False):
             cmd.append("--verbose")
         return cmd
@@ -839,6 +931,15 @@ def run_single_mode(args: argparse.Namespace, which: str) -> Path:
         before = _snapshot_subdirs(runs_parent)
         print(f"[Run: baseline] {' '.join(cmd)}", flush=True)
         subprocess.run(cmd, cwd=str(REPO_ROOT), env=env, check=True)
+        return _detect_new_run_dir(runs_parent, before)
+
+    if which in {"uniform", "videoseek"}:
+        runs_parent = output_dir / f"run_{which}"
+        before = _snapshot_subdirs(runs_parent)
+        print(f"[Run: {which}] {' '.join(cmd)}", flush=True)
+        subprocess.run(cmd, cwd=str(REPO_ROOT), env=env, check=True)
+        if args.resume and args.resume_log_path:
+            return Path(args.resume_log_path).resolve()
         return _detect_new_run_dir(runs_parent, before)
 
     raise ValueError(f"Unsupported run mode: {which}")
@@ -1260,10 +1361,17 @@ def _cmd_prepare(args: argparse.Namespace) -> Path:
 def _cmd_run(args: argparse.Namespace) -> Tuple[Optional[Path], Optional[Path]]:
     ma_dir: Optional[Path] = None
     bl_dir: Optional[Path] = None
-    if args.mode in {"multi_agent", "both"}:
+    extra_dirs: List[Path] = []
+    if args.mode in {"uniform", "all"}:
+        extra_dirs.append(run_single_mode(args, "uniform"))
+    if args.mode in {"videoseek", "all"}:
+        extra_dirs.append(run_single_mode(args, "videoseek"))
+    if args.mode in {"multi_agent", "both", "all"}:
         ma_dir = run_single_mode(args, "multi_agent")
-    if args.mode in {"baseline", "both"}:
+    if args.mode in {"baseline", "both", "all"}:
         bl_dir = run_single_mode(args, "baseline")
+    if ma_dir is None and bl_dir is None and extra_dirs:
+        return extra_dirs[0], None
     return ma_dir, bl_dir
 
 
@@ -1326,9 +1434,10 @@ def _add_prepare_args(p: argparse.ArgumentParser) -> None:
 
 
 def _add_run_args(p: argparse.ArgumentParser) -> None:
-    p.add_argument("--mode", default="multi_agent", choices=["multi_agent", "baseline", "both"])
+    p.add_argument("--mode", default="multi_agent", choices=["multi_agent", "baseline", "uniform", "videoseek", "both", "all"])
     p.add_argument("--tool_config", default="tool_configs/vcs_multi_agent.yaml")
     p.add_argument("--baseline_tool_config", default="tool_configs/vcs_standard.yaml")
+    p.add_argument("--videoseek_tool_config", default="tool_configs/videoseek.yaml")
     p.add_argument("--model_name_or_path", default="gpt-5")
     p.add_argument("--actor_model", default="")
     p.add_argument("--mllm_backend", default="")
@@ -1343,6 +1452,16 @@ def _add_run_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--subject_registry", type=_str2bool, default=False)
     p.add_argument("--use_subtitle", type=_str2bool, default=False)
     p.add_argument("--tool_call_strict_schema", type=_str2bool, default=True)
+    p.add_argument("--enable_routing", type=_str2bool, default=True)
+    p.add_argument("--enable_parallel_actors", type=_str2bool, default=True)
+    p.add_argument("--enable_dynamic_focus", type=_str2bool, default=True)
+    p.add_argument("--enable_stitched_verify", type=_str2bool, default=True)
+    p.add_argument("--enable_auto_stitched_verify", type=_str2bool, default=True)
+    p.add_argument("--enable_overview_cache", type=_str2bool, default=True)
+    p.add_argument("--uniform_frames", type=int, default=64)
+    p.add_argument("--uniform_max_edge", type=int, default=320)
+    p.add_argument("--videoseek_alpha", type=int, default=2)
+    p.add_argument("--videoseek_max_turns", type=int, default=10)
     p.add_argument("--workers", type=int, default=2)
     p.add_argument("--max_actor_workers", type=int, default=3)
     p.add_argument("--data_start", type=int, default=0)

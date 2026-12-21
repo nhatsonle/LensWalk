@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 import re
+import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -26,6 +27,37 @@ RUN_START_TIME = time.strftime("%Y%m%d_%H%M%S")
 def _safe_path_label(value: Optional[str]) -> str:
     raw = os.path.basename(value or "") or "single_video"
     return re.sub(r"[^A-Za-z0-9_.-]+", "_", raw).strip("_") or "single_video"
+
+
+def _query_peak_vram_gb() -> Optional[float]:
+    """Best-effort peak GPU memory query via PyTorch CUDA or nvidia-smi."""
+    try:
+        import torch  # type: ignore
+
+        if torch.cuda.is_available():
+            peak_bytes = max(
+                int(torch.cuda.max_memory_allocated(i))
+                for i in range(torch.cuda.device_count())
+            )
+            if peak_bytes > 0:
+                return round(peak_bytes / (1024.0 ** 3), 3)
+    except Exception:
+        pass
+    try:
+        proc = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            vals = [float(ln.strip()) for ln in proc.stdout.splitlines() if ln.strip()]
+            if vals:
+                return round(max(vals) / 1024.0, 3)
+    except Exception:
+        pass
+    return None
 
 
 def _str2bool(v: Any) -> bool:
@@ -96,6 +128,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--use_subtitle", type=_str2bool, default=False)
     p.add_argument("--tool_call_strict_schema", type=_str2bool, default=True)
 
+    # Ablation switches (all True by default for full Multi-Agent)
+    p.add_argument("--enable_routing", type=_str2bool, default=True)
+    p.add_argument("--enable_parallel_actors", type=_str2bool, default=True)
+    p.add_argument("--enable_dynamic_focus", type=_str2bool, default=True)
+    p.add_argument("--enable_stitched_verify", type=_str2bool, default=True)
+    p.add_argument("--enable_auto_stitched_verify", type=_str2bool, default=True)
+    p.add_argument("--enable_overview_cache", type=_str2bool, default=True)
+
     p.add_argument("--data_start", type=int, default=0)
     p.add_argument("--data_end", type=int, default=-1)
     p.add_argument("--workers", type=int, default=2)
@@ -146,6 +186,12 @@ def main(argv: Optional[List[str]] = None) -> Dict[str, Any]:
         conditional_overview=args.conditional_overview,
         max_actor_workers=args.max_actor_workers,
         verbose=args.verbose,
+        enable_routing=args.enable_routing,
+        enable_parallel_actors=args.enable_parallel_actors,
+        enable_dynamic_focus=args.enable_dynamic_focus,
+        enable_stitched_verify=args.enable_stitched_verify,
+        enable_auto_stitched_verify=args.enable_auto_stitched_verify,
+        enable_overview_cache=args.enable_overview_cache,
     )
 
     label = _safe_path_label(args.bench_name or args.video_path)
@@ -190,7 +236,10 @@ def main(argv: Optional[List[str]] = None) -> Dict[str, Any]:
             "answer": out["final_answer"],
             "route": out.get("route"),
             "query_type": out.get("query_type"),
+            "plan_parse_failed": bool(out.get("plan_parse_failed", False)),
             "budget": out["budget"],
+            "real_gpu_frames": out["budget"].get("real_gpu_frames", out["budget"]["total_frames_used"]),
+            "usage": out.get("usage", {}),
             "replan_count": out["replan_count"],
             "has_stitched_verified": out["has_stitched_verified"],
             "overview_skipped_reason": out["overview_skipped_reason"],
@@ -295,7 +344,10 @@ def main(argv: Optional[List[str]] = None) -> Dict[str, Any]:
                 "score": score,
                 "route": out.get("route"),
                 "query_type": out.get("query_type"),
+                "plan_parse_failed": bool(out.get("plan_parse_failed", False)),
                 "budget": out["budget"],
+                "real_gpu_frames": out["budget"].get("real_gpu_frames", out["budget"]["total_frames_used"]),
+                "usage": out.get("usage", {}),
                 "replan_count": out["replan_count"],
                 "has_stitched_verified": out["has_stitched_verified"],
                 "overview_skipped_reason": out["overview_skipped_reason"],
@@ -323,16 +375,22 @@ def main(argv: Optional[List[str]] = None) -> Dict[str, Any]:
                 "error": err_str,
                 "route": None,
                 "query_type": None,
+                "plan_parse_failed": False,
                 "budget": {
                     "total_frame_budget": args.total_frame_budget,
                     "overview_frames": 0,
+                    "cached_overview_frames": 0,
                     "global_scan_frames": 0,
                     "actor_frames": 0,
                     "verify_frames": 0,
                     "fallback_frames": 0,
                     "total_frames_used": 0,
+                    "real_gpu_frames": 0,
                     "remaining_budget": args.total_frame_budget,
+                    "budget_overflow": False,
                 },
+                "real_gpu_frames": 0,
+                "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "llm_calls": 0},
                 "replan_count": 0,
                 "has_stitched_verified": False,
                 "overview_skipped_reason": None,
@@ -373,11 +431,19 @@ def main(argv: Optional[List[str]] = None) -> Dict[str, Any]:
 
     all_records = [all_records_by_idx[k] for k in sorted(all_records_by_idx.keys())]
     n = len(all_records)
+    def _real_frames(r: Dict[str, Any]) -> int:
+        b = r.get("budget") or {}
+        if "real_gpu_frames" in b:
+            return int(b["real_gpu_frames"])
+        return max(0, int(b.get("total_frames_used", 0)) - int(b.get("cached_overview_frames", 0)))
+
     summary = {
         "total_items": n,
         "error_items": sum(1 for r in all_records if r.get("error")),
         "accuracy": (sum(r.get("score", 0.0) for r in all_records) / n) if n else 0.0,
         "avg_total_frames": (sum(r["budget"]["total_frames_used"] for r in all_records) / n) if n else 0.0,
+        "avg_real_gpu_frames": (sum(_real_frames(r) for r in all_records) / n) if n else 0.0,
+        "cache_hit_frames_saved": sum(int(r["budget"].get("cached_overview_frames", 0)) for r in all_records),
         "avg_overview_frames": (sum(r["budget"]["overview_frames"] for r in all_records) / n) if n else 0.0,
         "avg_global_scan_frames": (
             sum(r["budget"].get("global_scan_frames", 0) for r in all_records) / n
@@ -387,6 +453,38 @@ def main(argv: Optional[List[str]] = None) -> Dict[str, Any]:
         "avg_actor_frames": (sum(r["budget"]["actor_frames"] for r in all_records) / n) if n else 0.0,
         "avg_verify_frames": (sum(r["budget"]["verify_frames"] for r in all_records) / n) if n else 0.0,
         "avg_fallback_frames": (sum(r["budget"]["fallback_frames"] for r in all_records) / n) if n else 0.0,
+        "budget_overflow_rate": (
+            sum(1 for r in all_records if bool(r["budget"].get("budget_overflow"))) / n
+        )
+        if n
+        else 0.0,
+        "plan_parse_fail_rate": (
+            sum(1 for r in all_records if bool(r.get("plan_parse_failed"))) / n
+        )
+        if n
+        else 0.0,
+        "avg_prompt_tokens": (
+            sum(int((r.get("usage") or {}).get("prompt_tokens", 0)) for r in all_records) / n
+        )
+        if n
+        else 0.0,
+        "avg_completion_tokens": (
+            sum(int((r.get("usage") or {}).get("completion_tokens", 0)) for r in all_records) / n
+        )
+        if n
+        else 0.0,
+        "avg_total_tokens": (
+            sum(int((r.get("usage") or {}).get("total_tokens", 0)) for r in all_records) / n
+        )
+        if n
+        else 0.0,
+        "avg_llm_calls": (
+            sum(int((r.get("usage") or {}).get("llm_calls", 0)) for r in all_records) / n
+        )
+        if n
+        else 0.0,
+        "avg_elapsed_sec": (sum(float(r.get("elapsed_sec", 0.0)) for r in all_records) / n) if n else 0.0,
+        "peak_vram_gb": _query_peak_vram_gb(),
         "direct_answer_rate": (
             sum(1 for r in all_records if r.get("route") == "DIRECT_ANSWER") / n
         )

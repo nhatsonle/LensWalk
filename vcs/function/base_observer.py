@@ -495,6 +495,26 @@ class BaseVideoObserver(ToolBase):
         except Exception:
             return ""
 
+    def _extract_usage_dict(self, resp: Any) -> Dict[str, int]:
+        """Safely extract prompt/completion/total tokens from a Chat Completions response."""
+        usage = getattr(resp, "usage", None)
+        if usage is None and isinstance(resp, dict):
+            usage = resp.get("usage")
+        if usage is None:
+            return {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "calls": 1}
+
+        def _get(key: str) -> int:
+            val = usage.get(key) if isinstance(usage, dict) else getattr(usage, key, None)
+            try:
+                return max(0, int(val or 0))
+            except (TypeError, ValueError):
+                return 0
+
+        pt = _get("prompt_tokens")
+        ct = _get("completion_tokens")
+        tt = _get("total_tokens") or (pt + ct)
+        return {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": tt, "calls": 1}
+
     def _parse_observation_payload(
         self,
         raw_text: str,
@@ -545,12 +565,14 @@ class BaseVideoObserver(ToolBase):
         text: str,
         interval_dict: Dict[str, float],
         subject_registry: Optional[Dict[str, Any]] = None,
+        metadata: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Build the serialized observation payload."""
         return {
             "interval": interval_dict,
             "description": text if text else "(model returned no content)",
             "subject_registry": subject_registry or {},
+            "metadata": dict(metadata or {}),
         }
 
     def call_mllm_backend(
@@ -608,12 +630,18 @@ class BaseVideoObserver(ToolBase):
                     raise
 
                 raw_text = self._extract_text_from_response(resp) if resp is not None else ""
+                usage_dict = self._extract_usage_dict(resp)
                 parsed_text, registry_payload = self._parse_observation_payload(
                     raw_text,
                     subject_registry=use_subject_registry,
                 )
                 interval_dict = self._interval_dict_for_group(group_intervals, idx)
-                obs = self._make_observation(parsed_text, interval_dict, registry_payload)
+                obs = self._make_observation(
+                    parsed_text,
+                    interval_dict,
+                    registry_payload,
+                    metadata={"token_usage": usage_dict},
+                )
                 return idx, obs
 
             n = len(frame_groups)

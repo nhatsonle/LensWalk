@@ -66,6 +66,7 @@ class ScenarioFakeCompletions:
         self.actor_turn_counts: dict[str, int] = {}
         self.synth_calls = 0
         self.overview_calls = 0
+        self.plan_calls = 0
 
     def create(self, **kwargs):
         messages = kwargs.get("messages") or []
@@ -125,11 +126,11 @@ class ScenarioFakeCompletions:
                         "final_answer": "None of the above",
                         "reasoning": "The evidence is ambiguous so none of the options are directly confirmed.",
                     }
-                elif self.scenario == "auto_stitched_guardrail":
+                elif self.scenario in {"auto_stitched_guardrail", "auto_stitched_guardrail_not_found"}:
                     payload = {
                         "action": "FINISH",
                         "final_answer": "A",
-                        "reasoning": "Model attempted premature FINISH even though Actors returned NOT_FOUND.",
+                        "reasoning": "Model attempted premature FINISH.",
                     }
                 else:
                     payload = {
@@ -163,7 +164,34 @@ class ScenarioFakeCompletions:
                     ]
                 )
 
+            if "Your previous reply was not a valid JSON plan." in joined:
+                self.plan_calls += 1
+                repaired = {
+                    "route": "SINGLE_HYPOTHESIS",
+                    "query_type": "local_event",
+                    "reasoning": "Repaired valid plan JSON.",
+                    "hypotheses": [
+                        {
+                            "hypothesis_id": "H1",
+                            "interval": {"start_sec": 0.0, "end_sec": 10.0},
+                            "sub_query": "Check blue region.",
+                            "rationale": "Repaired interval.",
+                            "allocated_frames": 24,
+                        }
+                    ],
+                }
+                return SimpleNamespace(
+                    choices=[SimpleNamespace(message=_CompatMessage(content=json.dumps(repaired)))],
+                    usage=SimpleNamespace(prompt_tokens=120, completion_tokens=40, total_tokens=160),
+                )
+
             if "Orchestrator Agent of a multi-agent video understanding system" in joined:
+                self.plan_calls += 1
+                if self.scenario == "planner_json_retry":
+                    return SimpleNamespace(
+                        choices=[SimpleNamespace(message=_CompatMessage(content="Sure! Here is my thought process without JSON."))],
+                        usage=SimpleNamespace(prompt_tokens=200, completion_tokens=30, total_tokens=230),
+                    )
                 if self.scenario in {"direct_answer", "direct_answer_guardrail"}:
                     plan = {
                         "route": "DIRECT_ANSWER",
@@ -204,7 +232,7 @@ class ScenarioFakeCompletions:
                             }
                         ],
                     }
-                elif self.scenario in {"explicit_ts", "auto_stitched_guardrail"}:
+                elif self.scenario in {"explicit_ts", "auto_stitched_guardrail", "auto_stitched_guardrail_not_found"}:
                     plan = {
                         "reasoning": "Single region hypothesis for testing.",
                         "hypotheses": [
@@ -300,7 +328,7 @@ class ScenarioFakeCompletions:
                 )
                 return SimpleNamespace(choices=[SimpleNamespace(message=_CompatMessage(tool_calls=[tc]))])
 
-        if self.scenario == "auto_stitched_guardrail" and turn == 1:
+        if self.scenario in {"auto_stitched_guardrail", "auto_stitched_guardrail_not_found"} and turn == 1:
             tc = _CompatToolCall(
                 f"call_df_{hid}_{turn}",
                 "dynamic_focus",
@@ -334,7 +362,7 @@ class ScenarioFakeCompletions:
             return SimpleNamespace(choices=[SimpleNamespace(message=_CompatMessage(tool_calls=[tc]))])
 
         # Turn 2+: submit_report
-        if (self.scenario == "fallback_replan" and not hid.startswith("F")) or self.scenario == "auto_stitched_guardrail":
+        if (self.scenario == "fallback_replan" and not hid.startswith("F")) or self.scenario == "auto_stitched_guardrail_not_found":
             report_args = {
                 "status": "NOT_FOUND",
                 "candidate_answer": None,
@@ -347,6 +375,20 @@ class ScenarioFakeCompletions:
                     }
                 ],
                 "uncertainties": "No target object seen in this interval.",
+            }
+        elif self.scenario == "auto_stitched_guardrail":
+            report_args = {
+                "status": "PARTIAL",
+                "candidate_answer": "A",
+                "confidence": "low",
+                "evidences": [
+                    {
+                        "interval": {"start_sec": 0.0, "end_sec": 6.0},
+                        "visual_fact": "Partial ambiguous evidence seen in early region.",
+                        "relevance": "partial",
+                    }
+                ],
+                "uncertainties": "Low confidence requires stitched verification.",
             }
         elif self.scenario == "stitched_verify":
             report_args = {
@@ -391,6 +433,7 @@ def _run_scenario(
     question: str,
     force_overview: bool | None = None,
     scan_min_span_sec: float = 60.0,
+    **coord_kwargs,
 ) -> dict:
     fake_client = ScenarioFakeClient(scenario)
     import vcs.function.base_observer as base_observer
@@ -417,6 +460,7 @@ def _run_scenario(
         max_actor_turns=3,
         max_replans=1,
         conditional_overview=True,
+        **coord_kwargs,
     )
     coord.actor_runner.scan_min_span_sec = float(scan_min_span_sec)
     return coord.run(
@@ -563,7 +607,7 @@ def main() -> None:
     assert disp_pad._clip_interval({"start_sec": 50.0, "end_sec": 60.0}, ctx_pad) is None
     print("[PASS] Case 11 (Zero-length interval auto-padding & out-of-bounds rejection)")
 
-    # Case 12: Guardrail auto-triggers STITCHED_VERIFY when Actors are weak/NOT_FOUND
+    # Case 12: Narrowed guardrail triggers on PARTIAL/weak evidence, skips blind ALL_NOT_FOUND
     out12 = _run_scenario(
         "auto_stitched_guardrail",
         "At 0:05, what color appears?\n(A) Blue\n(B) Green",
@@ -572,7 +616,90 @@ def main() -> None:
     assert out12["budget"]["verify_frames"] > 0, out12["budget"]
     assert any(d.get("action") == "STITCHED_VERIFY_GUARDRAIL" for d in out12["decision_trace"]), out12["decision_trace"]
     assert out12["final_answer"] == "B", out12
-    print("[PASS] Case 12 (Orchestrator guardrail auto-triggers STITCHED_VERIFY on NOT_FOUND)")
+
+    out12b = _run_scenario(
+        "auto_stitched_guardrail_not_found",
+        "At 0:05, what color appears?\n(A) Blue\n(B) Green",
+    )
+    assert out12b["has_stitched_verified"] is False, out12b
+    assert out12b["budget"]["verify_frames"] == 0, out12b["budget"]
+    print("[PASS] Case 12 (Guardrail triggers on PARTIAL/weak & skips blind ALL_NOT_FOUND)")
+
+    # Case 13: BM25 subtitle retrieval locates late-video keywords instead of [:8000] truncation
+    from vcs.multi_agent.orchestrator import _format_subtitles_for_planner
+    long_subs = []
+    for i in range(400):
+        t0 = i * 4.0
+        txt = (
+            "The presenter talks about ordinary weather patterns and daily routine."
+            if i != 370
+            else "Suddenly the archaeologist opens the emerald compass vault near the waterfall."
+        )
+        long_subs.append({"start_time": t0, "end_time": t0 + 3.8, "subtitle": txt})
+    bm25_out = _format_subtitles_for_planner(
+        long_subs,
+        question="What did the archaeologist open near the waterfall?",
+        max_chars=3000,
+    )
+    assert "emerald compass vault" in bm25_out, bm25_out[:500]
+    assert "BM25 retrieved" in bm25_out, bm25_out[:200]
+    assert len(bm25_out) <= 3005, len(bm25_out)
+    print("[PASS] Case 13 (BM25 subtitle retrieval finds late-video evidence past 8K chars)")
+
+    # Case 14: Phase 1 Planner JSON parse retry & token usage telemetry
+    out14 = _run_scenario(
+        "planner_json_retry",
+        "At 0:05, what color appears?\n(A) Blue\n(B) Red",
+    )
+    assert out14["plan_parse_failed"] is False, out14
+    assert out14["route"] == "SINGLE_HYPOTHESIS", out14
+    assert out14["usage"]["llm_calls"] >= 2, out14["usage"]
+    assert out14["usage"]["prompt_tokens"] >= 320, out14["usage"]
+    assert "real_gpu_frames" in out14["budget"] and "budget_overflow" in out14["budget"]
+    print("[PASS] Case 14 (Phase 1 Planner JSON repair retry & token telemetry)")
+
+    # Case 15: Ablation switches (routing, parallel actors, stitched verify, overview cache)
+    out15_route = _run_scenario(
+        "direct_answer",
+        "What is the main topic?\n(A) Color transition\n(B) Cooking",
+        enable_routing=False,
+    )
+    assert out15_route["route"] != "DIRECT_ANSWER", out15_route["route"]
+
+    out15_seq = _run_scenario(
+        "stitched_verify",
+        "Compare beginning and end.\n(A) Same\n(B) Different",
+        enable_parallel_actors=False,
+        enable_stitched_verify=False,
+    )
+    assert out15_seq["route"] == "SINGLE_HYPOTHESIS", out15_seq["route"]
+    assert out15_seq["has_stitched_verified"] is False, out15_seq
+
+    # Overview cache disabled must call overview_observer twice on same video
+    fake_nc = ScenarioFakeClient("direct_answer")
+    import vcs.function.base_observer as base_observer_nc
+    class _NoCacheOpenAI:
+        def __init__(self, *args, **kwargs):
+            self.chat = fake_nc.chat
+    base_observer_nc.OpenAI = _NoCacheOpenAI
+    disp_nc = VCSDispatcher(agent_tool_call="return", strict_call=True, subject_registry=False)
+    disp_nc.load_config(str(ROOT / "tool_configs" / "vcs_multi_agent.yaml"))
+    coord_nc = MultiAgentCoordinator(
+        dispatcher=disp_nc,
+        llm_client=fake_nc,
+        orchestrator_model="mock-orchestrator",
+        actor_model="mock-actor",
+        total_frame_budget=160,
+        overview_frames=16,
+        verify_reserve_frames=24,
+        enable_overview_cache=False,
+    )
+    coord_nc.run(question="Q1?\n(A) Blue\n(B) Red", video_path=str(VIDEO_PATH), duration_sec=30.0, session_id="nc1")
+    out_nc2 = coord_nc.run(question="Q2?\n(A) Blue\n(B) Red", video_path=str(VIDEO_PATH), duration_sec=30.0, session_id="nc2")
+    assert fake_nc.chat.completions.overview_calls == 2, fake_nc.chat.completions.overview_calls
+    assert out_nc2["budget"]["cached_overview_frames"] == 0, out_nc2["budget"]
+    assert out_nc2["budget"]["real_gpu_frames"] == out_nc2["budget"]["total_frames_used"], out_nc2["budget"]
+    print("[PASS] Case 15 (Ablation switches: routing, parallel actors, stitched verify, overview cache)")
 
     # Verify CLI runner end-to-end import + single-video invocation with monkeypatched build_llm_client
     import eval.infer_bench_multi_agent as runner_mod

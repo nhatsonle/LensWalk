@@ -168,6 +168,7 @@ class OverviewObserver(BaseVideoObserver):
             response_format={"type": "json_object"},
         )
         raw_text = self._extract_text_from_response(resp) if resp is not None else ""
+        usage_dict = self._extract_usage_dict(resp)
         parsed_frames = _parse_overview_json(raw_text)
         if parsed_frames:
             summary_text = "\n".join(
@@ -181,7 +182,11 @@ class OverviewObserver(BaseVideoObserver):
         obs = Observation(
             interval=coverage[0],
             description=summary_text,
-            metadata={"grid_count": num_groups, "timestamps": timestamps},
+            metadata={
+                "grid_count": num_groups,
+                "timestamps": timestamps,
+                "token_usage": usage_dict,
+            },
         )
         output = ToolOutput(
             observations=[obs],

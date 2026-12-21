@@ -37,6 +37,32 @@ def _extract_subject_updates(payload: Optional[Dict[str, Any]]) -> Dict[str, Any
     return merged
 
 
+def _extract_token_usage_from_payload(payload: Optional[Dict[str, Any]]) -> Dict[str, int]:
+    """Sum token_usage dictionaries stored under observation metadata."""
+    total_pt = 0
+    total_ct = 0
+    total_calls = 0
+    if isinstance(payload, dict):
+        for obs in payload.get("observations") or []:
+            if not isinstance(obs, dict):
+                continue
+            meta = obs.get("metadata")
+            if not isinstance(meta, dict):
+                continue
+            tu = meta.get("token_usage")
+            if not isinstance(tu, dict):
+                continue
+            total_pt += max(0, int(tu.get("prompt_tokens") or 0))
+            total_ct += max(0, int(tu.get("completion_tokens") or 0))
+            total_calls += max(0, int(tu.get("calls") or 0))
+    return {
+        "prompt_tokens": total_pt,
+        "completion_tokens": total_ct,
+        "total_tokens": total_pt + total_ct,
+        "calls": total_calls,
+    }
+
+
 def _build_report_from_dict(
     raw: Dict[str, Any],
     *,
@@ -106,6 +132,7 @@ class ActorRunner:
         scan_min_span_sec: float = 60.0,
         scan_budget_ratio: float = 0.55,
         min_focus_reserve_frames: int = 8,
+        enable_dynamic_focus: bool = True,
     ) -> None:
         self.dispatcher = dispatcher
         self.llm_client = llm_client
@@ -114,6 +141,7 @@ class ActorRunner:
         self.scan_min_span_sec = float(scan_min_span_sec)
         self.scan_budget_ratio = max(0.1, min(1.0, float(scan_budget_ratio)))
         self.min_focus_reserve_frames = max(0, int(min_focus_reserve_frames))
+        self.enable_dynamic_focus = bool(enable_dynamic_focus)
 
     def run(
         self,
@@ -171,7 +199,10 @@ class ActorRunner:
             {"role": "user", "content": usr_prompt},
         ]
 
-        allow_scan = span >= self.scan_min_span_sec and allocated >= 16
+        if self.enable_dynamic_focus:
+            allow_scan = span >= self.scan_min_span_sec and allocated >= 16
+        else:
+            allow_scan = True
         scan_calls_made = 0
         state.log(
             f"[Actor {hypothesis.hypothesis_id}] Start window=[{h_start:.1f}s-{h_end:.1f}s] "
@@ -195,9 +226,12 @@ class ActorRunner:
                     }
                 )
             else:
-                allowed_tools = {"dynamic_focus", "submit_report"}
-                if allow_scan and scan_calls_made == 0:
-                    allowed_tools.add("scan_observer")
+                if self.enable_dynamic_focus:
+                    allowed_tools = {"dynamic_focus", "submit_report"}
+                    if allow_scan and scan_calls_made == 0:
+                        allowed_tools.add("scan_observer")
+                else:
+                    allowed_tools = {"scan_observer", "submit_report"}
 
             tool_schemas = self.dispatcher.get_tool_schemas(allowed_tools)
             resp = call_chat_with_retry(
@@ -207,6 +241,7 @@ class ActorRunner:
                 tools=tool_schemas or None,
                 tool_choice="required" if is_last_turn and tool_schemas else None,
             )
+            state.record_llm_usage(resp)
             msg = resp.choices[0].message
             msg_dict = msg.model_dump() if hasattr(msg, "model_dump") else {
                 "role": "assistant",
@@ -298,7 +333,8 @@ class ActorRunner:
                     remaining_actor_budget if tool_name.lower() != "submit_report" else None
                 )
                 if (
-                    tool_name.lower() == "scan_observer"
+                    self.enable_dynamic_focus
+                    and tool_name.lower() == "scan_observer"
                     and turn < self.max_turns - 2
                     and remaining_actor_budget >= 2 * self.min_focus_reserve_frames
                 ):
@@ -387,12 +423,14 @@ class ActorRunner:
                     + (f" | error={err_msg}" if err_msg else "")
                 )
 
+                tool_usage = _extract_token_usage_from_payload(payload)
                 state.record_usage(
                     phase=phase,
                     frames=frames_used,
                     coverage=tool_cov,
                     mark_covered=True,
                     subject_updates=subject_updates,
+                    token_usage=tool_usage,
                     log_entry={
                         "session_id": session_id,
                         "phase": phase,
@@ -408,7 +446,8 @@ class ActorRunner:
                 observations_seen.append(obs_text)
                 rem_after = max(0, allocated - actor_used_frames)
                 if (
-                    tool_name.lower() == "scan_observer"
+                    self.enable_dynamic_focus
+                    and tool_name.lower() == "scan_observer"
                     and err_msg is None
                     and rem_after > 0
                     and turn < self.max_turns - 2

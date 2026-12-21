@@ -1,0 +1,86 @@
+tools:
+  - name: overview
+    class: overview_observer
+    description: >
+      Rapidly scans the entire video by uniformly sampling 16*alpha frames into
+      2x4 grid sheets to build a coarse storyline and identify candidate intervals.
+    _type: func
+    base_fps: 0.1
+    base_frame_num: 64
+    base_max_edge_length: 256
+    short_side: 256
+    arguments:
+      num_frames:
+        description: Number of frames to sample across the whole video (managed by VideoSeek alpha).
+        type: integer
+        minimum: 8
+        default: 32
+
+  - name: skim
+    class: dynamic_focus_observer
+    description: >
+      Low-cost coarse glance over a candidate interval [start_sec, end_sec]
+      (minimum span 4*alpha seconds), uniformly sampling 4*alpha frames at low
+      spatial resolution to check whether answer-relevant evidence is nearby.
+    _type: func
+    base_fps: 0.5
+    base_frame_num: 16
+    base_max_edge_length: 320
+    low_edge_length: 320
+    high_edge_length: 320
+    defs:
+      TimeInterval:
+        type: object
+        properties:
+          start_sec: { type: number, minimum: 0, description: "Start time in seconds (>= 0)." }
+          end_sec: { type: number, exclusiveMinimum: 0, description: "End time in seconds (> start_sec)." }
+        required: [start_sec, end_sec]
+        additionalProperties: false
+    arguments:
+      interval:
+        description: Candidate video interval to skim.
+        $ref: "#/$defs/TimeInterval"
+        required: true
+      query:
+        description: Focused question to check inside this interval.
+        type: string
+        required: true
+
+  - name: focus
+    class: dynamic_focus_observer
+    description: >
+      Fine-grained inspection of a short clip [start_sec, end_sec] at 1 FPS
+      (clip length capped at 4*alpha seconds) and high spatial resolution.
+    _type: func
+    base_fps: 1.0
+    base_frame_num: 16
+    base_max_edge_length: 720
+    low_edge_length: 720
+    high_edge_length: 720
+    defs:
+      TimeInterval:
+        type: object
+        properties:
+          start_sec: { type: number, minimum: 0, description: "Start time in seconds (>= 0)." }
+          end_sec: { type: number, exclusiveMinimum: 0, description: "End time in seconds (> start_sec)." }
+        required: [start_sec, end_sec]
+        additionalProperties: false
+    arguments:
+      interval:
+        description: Short clip interval to inspect densely at 1 FPS.
+        $ref: "#/$defs/TimeInterval"
+        required: true
+      query:
+        description: Fine-grained visual question for this clip.
+        type: string
+        required: true
+
+  - name: finish
+    class: finish
+    description: Return the final answer and terminate the VideoSeek loop.
+    _type: func
+    arguments:
+      answer:
+        description: For MCQ, ONLY ONE option letter (A-E). Otherwise a concise direct answer.
+        type: string
+        required: true

@@ -46,26 +46,100 @@ def has_explicit_timestamp(question: str) -> bool:
     return any(pat.search(question) for pat in _TIMESTAMP_PATTERNS)
 
 
+def extract_token_usage(resp: Any) -> Dict[str, int]:
+    """Safely extract prompt/completion/total token counts from an OpenAI-like response."""
+    usage = getattr(resp, "usage", None)
+    if usage is None and isinstance(resp, dict):
+        usage = resp.get("usage")
+    if usage is None:
+        return {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+
+    def _get(key: str) -> int:
+        if isinstance(usage, dict):
+            val = usage.get(key)
+        else:
+            val = getattr(usage, key, None)
+        try:
+            return max(0, int(val or 0))
+        except (TypeError, ValueError):
+            return 0
+
+    pt = _get("prompt_tokens")
+    ct = _get("completion_tokens")
+    tt = _get("total_tokens") or (pt + ct)
+    return {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": tt}
+
+
+def _extract_balanced_json(text: str) -> Optional[str]:
+    """Return the first balanced top-level ``{...}`` block tracking strings/escapes."""
+    start = text.find("{")
+    while start != -1:
+        depth = 0
+        in_str = False
+        escaped = False
+        for idx in range(start, len(text)):
+            ch = text[idx]
+            if in_str:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_str = False
+                continue
+            if ch == '"':
+                in_str = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return text[start : idx + 1]
+        start = text.find("{", start + 1)
+    return None
+
+
+def _strip_trailing_commas(candidate: str) -> str:
+    return re.sub(r",\s*([}\]])", r"\1", candidate)
+
+
 def extract_json_object(raw_text: str) -> Optional[Dict[str, Any]]:
-    """Parse a JSON object from raw LLM text, stripping markdown fences if present."""
+    """Parse a JSON object from raw LLM text with fence stripping, balanced-brace extraction, and trailing-comma cleanup."""
     text = (raw_text or "").strip()
     if not text:
         return None
     if text.startswith("```"):
         text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
         text = re.sub(r"\s*```$", "", text)
-    try:
-        obj = json.loads(text)
-        return obj if isinstance(obj, dict) else None
-    except Exception:
-        pass
+    # 1. Direct parse (and trailing-comma cleanup)
+    for cand in (text, _strip_trailing_commas(text)):
+        try:
+            obj = json.loads(cand)
+            if isinstance(obj, dict):
+                return obj
+        except Exception:
+            pass
+    # 2. Balanced brace block extraction
+    balanced = _extract_balanced_json(text)
+    if balanced:
+        for cand in (balanced, _strip_trailing_commas(balanced)):
+            try:
+                obj = json.loads(cand)
+                if isinstance(obj, dict):
+                    return obj
+            except Exception:
+                pass
+    # 3. Greedy fallback
     match = re.search(r"\{.*\}", text, flags=re.DOTALL)
     if match:
-        try:
-            obj = json.loads(match.group(0))
-            return obj if isinstance(obj, dict) else None
-        except Exception:
-            return None
+        raw_match = match.group(0)
+        for cand in (raw_match, _strip_trailing_commas(raw_match)):
+            try:
+                obj = json.loads(cand)
+                if isinstance(obj, dict):
+                    return obj
+            except Exception:
+                pass
     return None
 
 
@@ -200,10 +274,15 @@ class SharedVideoState:
     duration_sec: float
     total_frame_budget: int
     overview_frames: int = 0
+    cached_overview_frames: int = 0
     global_scan_frames: int = 0
     actor_frames: int = 0
     verify_frames: int = 0
     fallback_frames: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    llm_calls: int = 0
+    plan_parse_failed: bool = False
     covered_intervals: List[TimeInterval] = field(default_factory=list)
     actor_reports: List[ActorReport] = field(default_factory=list)
     subject_registry: SubjectRegistryState = field(default_factory=SubjectRegistryState)
@@ -234,6 +313,15 @@ class SharedVideoState:
     def remaining_budget(self) -> int:
         return max(0, self.total_frame_budget - self.used_frames)
 
+    def record_llm_usage(self, resp: Any) -> Dict[str, int]:
+        """Thread-safely accumulate LLM token usage and call count from a response object."""
+        usage = extract_token_usage(resp)
+        with self._lock:
+            self.llm_calls += 1
+            self.prompt_tokens += usage["prompt_tokens"]
+            self.completion_tokens += usage["completion_tokens"]
+        return usage
+
     def record_usage(
         self,
         *,
@@ -243,11 +331,15 @@ class SharedVideoState:
         mark_covered: bool = True,
         subject_updates: Optional[Dict[str, Any]] = None,
         log_entry: Optional[Dict[str, Any]] = None,
+        cached: bool = False,
+        token_usage: Optional[Dict[str, int]] = None,
     ) -> None:
         with self._lock:
             n = max(0, int(frames))
             if phase == "overview":
                 self.overview_frames += n
+                if cached:
+                    self.cached_overview_frames += n
             elif phase == "global_scan":
                 self.global_scan_frames += n
             elif phase == "actor":
@@ -256,6 +348,16 @@ class SharedVideoState:
                 self.verify_frames += n
             elif phase == "fallback":
                 self.fallback_frames += n
+            if token_usage:
+                pt = max(0, int(token_usage.get("prompt_tokens") or 0))
+                ct = max(0, int(token_usage.get("completion_tokens") or 0))
+                calls = int(token_usage.get("calls") or 0)
+                self.prompt_tokens += pt
+                self.completion_tokens += ct
+                if calls > 0:
+                    self.llm_calls += calls
+                elif pt > 0 or ct > 0:
+                    self.llm_calls += 1
             if mark_covered and coverage:
                 self.covered_intervals = merge_intervals(self.covered_intervals + list(coverage))
             if subject_updates:
@@ -282,14 +384,26 @@ class SharedVideoState:
                 min_span=min_span,
             )
 
-    def budget_breakdown(self) -> Dict[str, int]:
+    def budget_breakdown(self) -> Dict[str, Any]:
+        used = self.used_frames
         return {
             "total_frame_budget": self.total_frame_budget,
             "overview_frames": self.overview_frames,
+            "cached_overview_frames": self.cached_overview_frames,
             "global_scan_frames": self.global_scan_frames,
             "actor_frames": self.actor_frames,
             "verify_frames": self.verify_frames,
             "fallback_frames": self.fallback_frames,
-            "total_frames_used": self.used_frames,
+            "total_frames_used": used,
+            "real_gpu_frames": max(0, used - self.cached_overview_frames),
             "remaining_budget": self.remaining_budget,
+            "budget_overflow": bool(used > self.total_frame_budget),
+        }
+
+    def usage_breakdown(self) -> Dict[str, int]:
+        return {
+            "prompt_tokens": self.prompt_tokens,
+            "completion_tokens": self.completion_tokens,
+            "total_tokens": self.prompt_tokens + self.completion_tokens,
+            "llm_calls": self.llm_calls,
         }
