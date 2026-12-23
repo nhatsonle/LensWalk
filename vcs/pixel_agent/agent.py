@@ -269,7 +269,7 @@ class PixelGroundedAgent:
             model=self.model_name,
             messages=turn0_messages,
             temperature=0.0,
-            max_tokens=1 if is_mcq else 128,
+            max_tokens=8 if is_mcq else 128,
             logprobs=True,
             top_logprobs=5,
         )
@@ -424,7 +424,7 @@ class PixelGroundedAgent:
                     model=self.model_name,
                     messages=hd_messages,
                     temperature=0.0,
-                    max_tokens=1 if is_mcq else 128,
+                    max_tokens=8 if is_mcq else 128,
                     logprobs=True,
                     top_logprobs=5,
                 )
