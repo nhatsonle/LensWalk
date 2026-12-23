@@ -305,7 +305,7 @@ def main() -> None:
     ])
     cmd = build_mode_command(vmme_args, "pixel_agent")
     parsed = pa_cli.build_arg_parser().parse_args(cmd[3:])
-    assert parsed.total_frame_budget == 96 and parsed.coarse_frames == 48 and parsed.enable_spatial_crop is False
+    assert parsed.total_frame_budget == 96 and parsed.coarse_frames == 48 and parsed.max_agent_turns == 3 and parsed.enable_spatial_crop is False
     print("[PASS] Case 7 (CLI runner, summary_metrics, report compat & build_mode_command)")
 
 

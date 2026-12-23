@@ -71,7 +71,7 @@ class PixelGroundedAgent:
         coarse_max_edge: int = 320,
         mid_res_edge: int = 512,
         high_res_edge: int = 720,
-        max_agent_turns: int = 2,
+        max_agent_turns: int = 3,
         margin_threshold: float = 0.45,
         context_anchors: int = 4,
         hw_max_images: int = 64,
