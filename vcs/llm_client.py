@@ -98,7 +98,7 @@ def _normalize_response(raw_resp: Any) -> Any:
     tool_calls = _normalize_tool_calls(getattr(msg, "tool_calls", None))
     compat_msg = _CompatMessage(content=content, tool_calls=tool_calls)
     return SimpleNamespace(
-        choices=[SimpleNamespace(message=compat_msg)],
+        choices=[SimpleNamespace(message=compat_msg, logprobs=getattr(choices[0], "logprobs", None))],
         usage=getattr(raw_resp, "usage", None),
         model=getattr(raw_resp, "model", None),
         raw=raw_resp,

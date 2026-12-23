@@ -151,6 +151,8 @@ def call_chat_with_retry(
     tools: Optional[List[Dict[str, Any]]] = None,
     tool_choice: Optional[Any] = None,
     response_format: Optional[Dict[str, Any]] = None,
+    logprobs: Optional[bool] = None,
+    top_logprobs: Optional[int] = None,
     temperature: float = 0.2,
     max_tokens: Optional[int] = None,
     max_retries: int = 5,
@@ -167,6 +169,10 @@ def call_chat_with_retry(
         kwargs["tool_choice"] = tool_choice
     if response_format is not None:
         kwargs["response_format"] = response_format
+    if logprobs is not None:
+        kwargs["logprobs"] = bool(logprobs)
+        if top_logprobs is not None and kwargs["logprobs"]:
+            kwargs["top_logprobs"] = int(top_logprobs)
     resolved_max_tokens = max_tokens if max_tokens is not None else int(os.getenv("LENSWALK_MAX_TOKENS", "1024"))
     if resolved_max_tokens > 0:
         kwargs["max_tokens"] = resolved_max_tokens
@@ -186,6 +192,12 @@ def call_chat_with_retry(
                 "response_format" in msg or "json_schema" in msg or "json_object" in msg or "unsupported" in msg
             ):
                 kwargs.pop("response_format", None)
+                continue
+            if "logprobs" in kwargs and (
+                "logprobs" in msg or "top_logprobs" in msg or "unsupported" in msg
+            ):
+                kwargs.pop("logprobs", None)
+                kwargs.pop("top_logprobs", None)
                 continue
             if "extra_body" in kwargs and any(
                 tok in msg

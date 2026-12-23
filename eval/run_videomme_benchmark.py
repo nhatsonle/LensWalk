@@ -48,6 +48,12 @@ ROUTE_ORDER = (
     "GLOBAL_SCAN",
     "SINGLE_HYPOTHESIS",
     "MULTI_HYPOTHESIS",
+    "PIXEL_EARLY_EXIT",
+    "PIXEL_ZOOM",
+    "PIXEL_COMPARE",
+    "PIXEL_CROP",
+    "PIXEL_MULTI_STEP",
+    "VIDEOSEEK",
     "BASELINE",
     "UNKNOWN",
 )
@@ -862,6 +868,60 @@ def build_mode_command(args: argparse.Namespace, which: str) -> List[str]:
             cmd.append("--verbose")
         return cmd
 
+    if which == "pixel_agent":
+        cmd = [
+            sys.executable,
+            "-u",
+            str(REPO_ROOT / "eval" / "infer_pixel_agent.py"),
+            "--bench_name",
+            str(jsonl_path),
+            "--video_root",
+            str(video_dir),
+            "--subtitle_root",
+            str(subtitle_dir),
+            "--use_subtitle",
+            str(bool(args.use_subtitle)),
+            "--model_name_or_path",
+            str(args.model_name_or_path),
+            "--llm_backend",
+            str(args.llm_backend),
+            "--total_frame_budget",
+            str(getattr(args, "pixel_total_budget", 96)),
+            "--coarse_frames",
+            str(getattr(args, "pixel_coarse_frames", 48)),
+            "--max_agent_turns",
+            str(getattr(args, "pixel_max_turns", 2)),
+            "--margin_threshold",
+            str(getattr(args, "pixel_margin_threshold", 0.45)),
+            "--context_anchors",
+            str(getattr(args, "pixel_context_anchors", 4)),
+            "--data_start",
+            str(args.data_start),
+            "--data_end",
+            str(args.data_end),
+            "--workers",
+            str(args.workers),
+            "--output_dir",
+            str(output_dir),
+            "--custom_name",
+            f"{custom_name}_pixel" if args.mode in {"both", "all"} else custom_name,
+        ]
+        for flag in (
+            "enable_logprob_gate",
+            "enable_contrastive_prompt",
+            "enable_high_res",
+            "enable_spatial_crop",
+            "enable_confidence_fusion",
+            "enable_cross_question_memory",
+        ):
+            if hasattr(args, flag):
+                cmd.extend([f"--{flag}", str(bool(getattr(args, flag)))])
+        if getattr(args, "resume", False) and getattr(args, "resume_log_path", ""):
+            cmd.extend(["--resume", "True", "--resume_log_path", str(args.resume_log_path)])
+        if getattr(args, "verbose", False):
+            cmd.append("--verbose")
+        return cmd
+
     if which == "baseline":
         return [
             sys.executable,
@@ -933,7 +993,7 @@ def run_single_mode(args: argparse.Namespace, which: str) -> Path:
         subprocess.run(cmd, cwd=str(REPO_ROOT), env=env, check=True)
         return _detect_new_run_dir(runs_parent, before)
 
-    if which in {"uniform", "videoseek"}:
+    if which in {"uniform", "videoseek", "pixel_agent"}:
         runs_parent = output_dir / f"run_{which}"
         before = _snapshot_subdirs(runs_parent)
         print(f"[Run: {which}] {' '.join(cmd)}", flush=True)
@@ -1366,6 +1426,8 @@ def _cmd_run(args: argparse.Namespace) -> Tuple[Optional[Path], Optional[Path]]:
         extra_dirs.append(run_single_mode(args, "uniform"))
     if args.mode in {"videoseek", "all"}:
         extra_dirs.append(run_single_mode(args, "videoseek"))
+    if args.mode in {"pixel_agent", "all"}:
+        extra_dirs.append(run_single_mode(args, "pixel_agent"))
     if args.mode in {"multi_agent", "both", "all"}:
         ma_dir = run_single_mode(args, "multi_agent")
     if args.mode in {"baseline", "both", "all"}:
@@ -1434,7 +1496,7 @@ def _add_prepare_args(p: argparse.ArgumentParser) -> None:
 
 
 def _add_run_args(p: argparse.ArgumentParser) -> None:
-    p.add_argument("--mode", default="multi_agent", choices=["multi_agent", "baseline", "uniform", "videoseek", "both", "all"])
+    p.add_argument("--mode", default="multi_agent", choices=["multi_agent", "baseline", "uniform", "videoseek", "pixel_agent", "both", "all"])
     p.add_argument("--tool_config", default="tool_configs/vcs_multi_agent.yaml")
     p.add_argument("--baseline_tool_config", default="tool_configs/vcs_standard.yaml")
     p.add_argument("--videoseek_tool_config", default="tool_configs/videoseek.yaml")
@@ -1462,6 +1524,17 @@ def _add_run_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--uniform_max_edge", type=int, default=320)
     p.add_argument("--videoseek_alpha", type=int, default=2)
     p.add_argument("--videoseek_max_turns", type=int, default=10)
+    p.add_argument("--pixel_total_budget", type=int, default=96)
+    p.add_argument("--pixel_coarse_frames", type=int, default=48)
+    p.add_argument("--pixel_max_turns", type=int, default=2)
+    p.add_argument("--pixel_margin_threshold", type=float, default=0.45)
+    p.add_argument("--pixel_context_anchors", type=int, default=4)
+    p.add_argument("--enable_logprob_gate", type=_str2bool, default=True)
+    p.add_argument("--enable_contrastive_prompt", type=_str2bool, default=True)
+    p.add_argument("--enable_high_res", type=_str2bool, default=True)
+    p.add_argument("--enable_spatial_crop", type=_str2bool, default=True)
+    p.add_argument("--enable_confidence_fusion", type=_str2bool, default=True)
+    p.add_argument("--enable_cross_question_memory", type=_str2bool, default=True)
     p.add_argument("--workers", type=int, default=2)
     p.add_argument("--max_actor_workers", type=int, default=3)
     p.add_argument("--data_start", type=int, default=0)

@@ -978,6 +978,8 @@ def _cmd_run(args: argparse.Namespace) -> Tuple[Optional[Path], Optional[Path]]:
         extra_dirs.append(run_single_mode(args, "uniform"))
     if args.mode in {"videoseek", "all"}:
         extra_dirs.append(run_single_mode(args, "videoseek"))
+    if args.mode in {"pixel_agent", "all"}:
+        extra_dirs.append(run_single_mode(args, "pixel_agent"))
     if args.mode in {"multi_agent", "both", "all"}:
         ma_dir = run_single_mode(args, "multi_agent")
     if args.mode in {"baseline", "both", "all"}:
