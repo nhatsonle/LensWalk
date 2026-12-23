@@ -22,11 +22,13 @@ from eval.run_videomme_benchmark import (  # noqa: E402
     build_mode_command,
     generate_report,
 )
+from tests.mock_multi_agent_smoke import _ensure_synthetic_video  # noqa: E402
 from vcs.llm_client import _CompatMessage, _CompatToolCall  # noqa: E402
 
 
 def _ensure_fixture_video(dest: Path) -> None:
     src = ROOT / "tests" / "fixtures" / "videos" / "mock_multi_agent.mp4"
+    _ensure_synthetic_video(src)
     assert src.exists(), f"Missing fixture video: {src}"
     shutil.copyfile(src, dest)
 

@@ -20,6 +20,7 @@ from eval.run_videomme_benchmark import (  # noqa: E402
     build_arg_parser as build_vmme_parser,
     build_mode_command,
 )
+from tests.mock_multi_agent_smoke import _ensure_synthetic_video  # noqa: E402
 from vcs.llm_client import _CompatMessage  # noqa: E402
 from vcs.pixel_agent import (  # noqa: E402
     AdaptiveFPSSolver,
@@ -131,6 +132,7 @@ class _ScenarioFakeCompletions:
 def main() -> None:
     os.chdir(ROOT)
     video_path = str(ROOT / "tests" / "fixtures" / "videos" / "mock_multi_agent.mp4")
+    _ensure_synthetic_video(Path(video_path))
     assert Path(video_path).exists(), f"Missing fixture video: {video_path}"
 
     # Case 1: MCQ Early Exit
