@@ -5,6 +5,7 @@ import json
 import math
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -20,7 +21,6 @@ from eval.run_videomme_benchmark import (  # noqa: E402
     build_arg_parser as build_vmme_parser,
     build_mode_command,
 )
-from tests.mock_multi_agent_smoke import _ensure_synthetic_video  # noqa: E402
 from vcs.llm_client import _CompatMessage  # noqa: E402
 from vcs.pixel_agent import (  # noqa: E402
     AdaptiveFPSSolver,
@@ -29,6 +29,36 @@ from vcs.pixel_agent import (  # noqa: E402
     LedgerEntry,
     PixelGroundedAgent,
 )
+
+
+def _ensure_synthetic_video(path: Path) -> None:
+    """Create the synthetic 30s fixture video locally if missing (self-contained, no tests.* import)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists() and path.stat().st_size > 0:
+        return
+    try:
+        import cv2
+        import numpy as np
+
+        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+        writer = cv2.VideoWriter(str(path), fourcc, 2.0, (96, 64))
+        for i in range(60):  # 30 seconds at 2 fps
+            frame = np.zeros((64, 96, 3), dtype=np.uint8)
+            frame[:, :] = (255, 0, 0) if i < 30 else (0, 255, 0)
+            writer.write(frame)
+        writer.release()
+        if path.exists() and path.stat().st_size > 0:
+            return
+    except Exception:
+        pass
+    cmd = [
+        "ffmpeg", "-y", "-f", "lavfi",
+        "-i", "color=c=blue:s=96x64:d=30:r=2",
+        "-pix_fmt", "yuv420p", str(path),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0 or not path.exists():
+        raise RuntimeError(f"Could not generate synthetic test video: {proc.stderr}")
 
 
 def _make_lp_resp(content: str, probs_map: dict[str, float] | None = None, pt: int = 800, ct: int = 2):
