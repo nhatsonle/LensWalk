@@ -48,6 +48,8 @@ class ResolvedPixelPlan:
     max_total_frames: int
     crop_region: Optional[str] = None
     anti_revisit_applied: bool = False
+    timestamp_recovered: bool = False
+    global_jump_applied: bool = False
 
 
 def _encode_rgb_frame(
@@ -188,24 +190,95 @@ def _clip_val(val: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, val))
 
 
-def _parse_anchor_ids(raw_action: Dict[str, Any], max_id: int) -> List[int]:
-    ids: List[int] = []
-    raw_list = raw_action.get("frames")
-    if isinstance(raw_list, list):
-        for item in raw_list:
-            try:
-                idx = int(str(item).upper().lstrip("F").strip())
-                ids.append(max(1, min(max_id, idx)))
-            except Exception:
-                continue
+def _resolve_anchor_specs(
+    raw_action: Dict[str, Any],
+    current_anchors: AnchorSet,
+    coarse_anchors: Optional[AnchorSet] = None,
+) -> List[Tuple[float, float, str]]:
+    """Resolve raw anchor refs (local ``F``/int, global ``G``, or timestamp sec) to ``(ts, delta, kind)``."""
+    dur = max(0.5, float(current_anchors.duration_sec))
+    max_id = max(1, len(current_anchors.timestamps))
+    min_local = min(current_anchors.timestamps) if current_anchors.timestamps else 0.0
+    max_local = max(current_anchors.timestamps) if current_anchors.timestamps else dur
+
+    raw_tokens: List[Any] = []
+    if isinstance(raw_action.get("frames"), list):
+        raw_tokens.extend(raw_action["frames"])
     elif raw_action.get("frame") is not None:
+        raw_tokens.append(raw_action["frame"])
+
+    specs: List[Tuple[float, float, str]] = []
+    seen = set()
+
+    def _emit(ts: float, delta: float, kind: str) -> None:
+        clamped_ts = max(0.0, min(dur, float(ts)))
+        key = (round(clamped_ts, 1), kind)
+        if key not in seen:
+            seen.add(key)
+            specs.append((clamped_ts, max(1.0, float(delta)), kind))
+
+    for item in raw_tokens:
+        s = str(item).strip()
+        if not s:
+            continue
+        upper = s.upper()
+        if upper.startswith("G") and coarse_anchors is not None and coarse_anchors.timestamps:
+            try:
+                idx = int(round(float(upper[1:].strip())))
+                idx = max(1, min(len(coarse_anchors.timestamps), idx))
+                _emit(coarse_anchors.timestamps[idx - 1], coarse_anchors.delta0, "global")
+                continue
+            except Exception:
+                pass
+        if s.lower().endswith("s"):
+            try:
+                t_sec = float(s[:-1].strip())
+                delta = (
+                    current_anchors.delta0
+                    if (min_local - 15.0 <= t_sec <= max_local + 15.0)
+                    else (coarse_anchors.delta0 if coarse_anchors is not None else current_anchors.delta0)
+                )
+                _emit(t_sec, delta, "timestamp")
+                continue
+            except Exception:
+                pass
         try:
-            idx = int(str(raw_action["frame"]).upper().lstrip("F").strip())
-            ids.append(max(1, min(max_id, idx)))
+            val = float(upper.lstrip("F").strip())
         except Exception:
-            pass
-    # Deduplicate preserving order
-    return list(dict.fromkeys(ids))
+            continue
+        if not math.isfinite(val):
+            continue
+        if val <= 0:
+            _emit(current_anchors.timestamps[0], current_anchors.delta0, "local")
+        elif 1.0 <= val <= max_id and abs(val - round(val)) < 1e-6:
+            _emit(current_anchors.timestamps[int(round(val)) - 1], current_anchors.delta0, "local")
+        elif val > max_id:
+            if (
+                coarse_anchors is not None
+                and coarse_anchors.timestamps
+                and max_id < val <= len(coarse_anchors.timestamps)
+                and abs(val - round(val)) < 1e-6
+                and not (min_local - 20.0 <= val <= max_local + 20.0)
+            ):
+                _emit(coarse_anchors.timestamps[int(round(val)) - 1], coarse_anchors.delta0, "global")
+            elif 0.0 <= val <= dur + 10.0:
+                t_sec = min(dur, max(0.0, val))
+                delta = (
+                    current_anchors.delta0
+                    if (min_local - 15.0 <= t_sec <= max_local + 15.0)
+                    else (coarse_anchors.delta0 if coarse_anchors is not None else current_anchors.delta0)
+                )
+                _emit(t_sec, delta, "timestamp")
+            else:
+                _emit(current_anchors.timestamps[-1], current_anchors.delta0, "local")
+        else:
+            idx = max(1, min(max_id, int(round(val))))
+            _emit(current_anchors.timestamps[idx - 1], current_anchors.delta0, "local")
+
+    if not specs and current_anchors.timestamps:
+        mid_i = len(current_anchors.timestamps) // 2
+        _emit(current_anchors.timestamps[mid_i], current_anchors.delta0, "local")
+    return specs
 
 
 class AdaptiveFPSSolver:
@@ -219,6 +292,7 @@ class AdaptiveFPSSolver:
         turns_remaining: int,
         ledger: InEpisodeLedger,
         *,
+        coarse_anchors: Optional[AnchorSet] = None,
         hw_max_images: int = 64,
         context_anchors: int = 4,
         mid_res_edge: int = 512,
@@ -228,24 +302,24 @@ class AdaptiveFPSSolver:
     ) -> ResolvedPixelPlan:
         dur = max(0.5, float(current_anchors.duration_sec))
         vfps = max(0.5, float(current_anchors.video_fps))
-        delta0 = max(1.0, float(current_anchors.delta0))
-        max_id = max(1, len(current_anchors.timestamps))
         rem = max(1, int(remaining_budget))
+        min_local = min(current_anchors.timestamps) if current_anchors.timestamps else 0.0
+        max_local = max(current_anchors.timestamps) if current_anchors.timestamps else dur
 
         act = str(action_dict.get("action") or "zoom").strip().lower()
         if act not in {"zoom", "compare", "crop"}:
             act = "zoom"
 
-        anchor_ids = _parse_anchor_ids(action_dict, max_id)
-        if not anchor_ids:
-            anchor_ids = [max(1, (max_id + 1) // 2)]
+        specs = _resolve_anchor_specs(action_dict, current_anchors, coarse_anchors=coarse_anchors)
+        timestamp_recovered = any(src == "timestamp" for _, _, src in specs)
+        global_jump_applied = any(src == "global" for _, _, src in specs)
 
         crop_region: Optional[str] = None
         if act == "crop":
             if enable_spatial_crop:
                 raw_reg = str(action_dict.get("region") or "center").strip().lower().replace("-", "_").replace(" ", "_")
                 crop_region = raw_reg if raw_reg in CROP_REGIONS else "center"
-                t_k = current_anchors.timestamps[anchor_ids[0] - 1]
+                t_k = specs[0][0]
                 s = max(0.0, t_k - 2.0)
                 e = min(dur, t_k + 2.0)
                 if e - s < 0.5:
@@ -259,27 +333,31 @@ class AdaptiveFPSSolver:
                     max_edge=target_edge,
                     max_total_frames=max_f,
                     crop_region=crop_region,
+                    timestamp_recovered=timestamp_recovered,
+                    global_jump_applied=global_jump_applied,
                 )
             act = "zoom"
 
-        if act == "compare" and len(anchor_ids) >= 2:
+        if act == "compare" and len(specs) >= 2:
             raw_spans: List[Tuple[float, float]] = []
-            r_j = _clip_val(0.5 * delta0, 4.0, 20.0)
-            for aid in anchor_ids[:3]:
-                t_j = current_anchors.timestamps[aid - 1]
+            for t_j, d_j, _ in specs[:3]:
+                r_j = _clip_val(0.5 * d_j, 4.0, 20.0)
                 raw_spans.append((max(0.0, t_j - r_j), min(dur, t_j + r_j)))
             spans = _merge_tuples(raw_spans, gap_tol=1.0)
         else:
             act = "zoom"
-            if len(anchor_ids) == 1:
-                t_k = current_anchors.timestamps[anchor_ids[0] - 1]
-                r = _clip_val(0.75 * delta0, 6.0, 45.0)
+            if len(specs) == 1:
+                t_k, d_k, src_k = specs[0]
+                r = _clip_val(0.75 * d_k, 6.0, 45.0)
+                if src_k == "timestamp" and (min_local - 15.0 <= t_k <= max_local + 15.0):
+                    r = min(r, 12.0)
                 s, e = max(0.0, t_k - r), min(dur, t_k + r)
             else:
-                t_lo = min(current_anchors.timestamps[a - 1] for a in anchor_ids)
-                t_hi = max(current_anchors.timestamps[a - 1] for a in anchor_ids)
-                s = max(0.0, t_lo - 0.5 * delta0)
-                e = min(dur, t_hi + 0.5 * delta0)
+                t_lo = min(ts for ts, _, _ in specs)
+                t_hi = max(ts for ts, _, _ in specs)
+                d_ref = min(d for _, d, _ in specs)
+                s = max(0.0, t_lo - 0.5 * d_ref)
+                e = min(dur, t_hi + 0.5 * d_ref)
                 if e - s > 90.0:
                     mid = (s + e) / 2.0
                     s, e = max(0.0, mid - 45.0), min(dur, mid + 45.0)
@@ -341,6 +419,8 @@ class AdaptiveFPSSolver:
             max_total_frames=b_turn,
             crop_region=None,
             anti_revisit_applied=anti_revisit,
+            timestamp_recovered=timestamp_recovered,
+            global_jump_applied=global_jump_applied,
         )
 
 

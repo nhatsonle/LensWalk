@@ -29,6 +29,7 @@ from vcs.pixel_agent import (  # noqa: E402
     LedgerEntry,
     PixelGroundedAgent,
 )
+from vcs.pixel_agent.uncertainty import UncertaintyResult, fuse_mcq_predictions  # noqa: E402
 
 
 def _ensure_synthetic_video(path: Path) -> None:
@@ -338,7 +339,95 @@ def main() -> None:
     cmd = build_mode_command(vmme_args, "pixel_agent")
     parsed = pa_cli.build_arg_parser().parse_args(cmd[3:])
     assert parsed.total_frame_budget == 96 and parsed.coarse_frames == 48 and parsed.max_agent_turns == 3 and parsed.enable_spatial_crop is False
+    default_pa = pa_cli.build_arg_parser().parse_args(["--bench_name", "x.jsonl"])
+    assert default_pa.margin_threshold == 0.75 and default_pa.max_agent_turns == 3, default_pa
     print("[PASS] Case 7 (CLI runner, summary_metrics, report compat & build_mode_command)")
+
+    # Case 8: v1.1 patches (timestamp recovery, global G-jump, calibrated fusion, Turn-2 global timeline)
+    coarse_48 = AnchorSet(
+        data_urls=[""] * 48,
+        timestamps=[round(i * (980.0 / 47.0), 1) for i in range(48)],
+        duration_sec=980.0,
+        video_fps=2.0,
+        delta0=980.0 / 47.0,
+        resolution=320,
+    )
+    local_24 = AnchorSet(
+        data_urls=[""] * 24,
+        timestamps=[round(589.5 + i * (31.5 / 23.0), 1) for i in range(24)],
+        duration_sec=980.0,
+        video_fps=2.0,
+        delta0=31.5 / 23.0,
+        resolution=512,
+    )
+    empty_ledger = InEpisodeLedger()
+    # 8a: Timestamp recovery ([594, 595, 596] inside 980s video, NOT clamped to end of local 24-frame window)
+    plan_ts = AdaptiveFPSSolver.resolve_action(
+        {"action": "zoom", "frames": [594, 595, 596]},
+        local_24,
+        30,
+        2,
+        empty_ledger,
+        coarse_anchors=coarse_48,
+    )
+    ts_s, ts_e, _ = plan_ts.intervals_with_fps[0]
+    assert plan_ts.timestamp_recovered is True and ts_s <= 594.0 and ts_e >= 596.0 and ts_e < 605.0, plan_ts
+
+    # 8b: Global escape hatch ("G03" jumps to coarse_48.timestamps[2])
+    plan_gj = AdaptiveFPSSolver.resolve_action(
+        {"action": "zoom", "frames": ["G03"]},
+        local_24,
+        30,
+        2,
+        empty_ledger,
+        coarse_anchors=coarse_48,
+    )
+    gj_s, gj_e, _ = plan_gj.intervals_with_fps[0]
+    target_g3 = coarse_48.timestamps[2]
+    assert plan_gj.global_jump_applied is True and gj_s <= target_g3 <= gj_e, plan_gj
+
+    # 8c: Calibrated fusion rolls back off-top2 moderate HD (idx=65) & preserves strong in-top2 rescue (idx=22)
+    t0_65 = UncertaintyResult(
+        answer="B", raw_text="B", margin=0.32, has_logprobs=True,
+        probs={"A": 0.23, "B": 0.55, "C": 0.10, "D": 0.06, "E": 0.06}, top2=("B", "A"),
+    )
+    hd_65 = UncertaintyResult(
+        answer="C", raw_text="C", margin=0.57, has_logprobs=True,
+        probs={"A": 0.06, "B": 0.13, "C": 0.70, "D": 0.06, "E": 0.05}, top2=("C", "B"),
+    )
+    ans_65, _, _, rb_65 = fuse_mcq_predictions(t0_65, hd_65, enable_fusion=True, hd_turns=[hd_65], is_global_scope=False)
+    assert ans_65 == "B" and rb_65 is True, (ans_65, rb_65)
+
+    t0_22 = UncertaintyResult(
+        answer="C", raw_text="C", margin=0.04, has_logprobs=True,
+        probs={"A": 0.08, "B": 0.08, "C": 0.40, "D": 0.08, "E": 0.36}, top2=("C", "E"),
+    )
+    hd_22 = UncertaintyResult(
+        answer="E", raw_text="E", margin=0.985, has_logprobs=True,
+        probs={"A": 0.002, "B": 0.002, "C": 0.005, "D": 0.001, "E": 0.99}, top2=("E", "C"),
+    )
+    ans_22, _, _, rb_22 = fuse_mcq_predictions(t0_22, hd_22, enable_fusion=True, hd_turns=[hd_22], is_global_scope=False)
+    assert ans_22 == "E" and rb_22 is False, (ans_22, rb_22)
+
+    # 8d: End-to-end Turn-2 action prompt includes Global Video Timeline & G01=
+    c8 = _ScenarioFakeCompletions("compare_crop")
+    a8 = PixelGroundedAgent(
+        llm_client=SimpleNamespace(chat=SimpleNamespace(completions=c8)),
+        model_name="mock-vlm",
+        total_frame_budget=48,
+        coarse_frames=8,
+        coarse_max_edge=128,
+        mid_res_edge=256,
+        high_res_edge=320,
+        max_agent_turns=3,
+        margin_threshold=0.75,
+        context_anchors=2,
+    )
+    o8 = a8.run(question="Corner text?\nOptions: A. One, B. Two, C. Three, D. Four", video_path=video_path, session_id="c8")
+    t2_prompts = [p for p in c8.seen_prompts if "[Turn 2/" in p]
+    assert t2_prompts and "Global Video Timeline" in t2_prompts[0] and "G01=" in t2_prompts[0], c8.seen_prompts
+    assert "timestamp_recovered" in o8["tool_call_logs"][0] and "global_jump" in o8["tool_call_logs"][0]
+    print("[PASS] Case 8 (v1.1: timestamp recovery, G-jump, calibrated fusion rollback/rescue, Turn-2 global timeline)")
 
 
 if __name__ == "__main__":

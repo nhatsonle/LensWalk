@@ -199,13 +199,30 @@ def evaluate_open_ended_response(resp: Any) -> UncertaintyResult:
     )
 
 
+def _temper_probs(probs: Dict[str, float], temperature: float) -> Dict[str, float]:
+    """Soften overconfident HD probabilities via temperature scaling."""
+    inv_t = 1.0 / max(0.5, float(temperature))
+    raw = {k: max(float(v), 1e-9) ** inv_t for k, v in probs.items()}
+    total = sum(raw.values()) or 1.0
+    return {k: v / total for k, v in raw.items()}
+
+
+def _margin_from_probs(probs: Dict[str, float]) -> float:
+    vals = sorted((float(v) for v in probs.values()), reverse=True)
+    if not vals:
+        return 0.0
+    return max(0.0, min(1.0, vals[0] - (vals[1] if len(vals) > 1 else 0.0)))
+
+
 def fuse_mcq_predictions(
     turn0: UncertaintyResult,
     best_hd: Optional[UncertaintyResult],
     *,
     enable_fusion: bool = True,
+    hd_turns: Optional[Sequence[UncertaintyResult]] = None,
+    is_global_scope: bool = False,
 ) -> Tuple[str, float, Dict[str, float], bool]:
-    """Confidence-gated fusion of Turn-0 and best HD MCQ distributions.
+    """Confidence-gated fusion of Turn-0 and tempered HD MCQ distributions.
 
     Returns ``(final_answer, final_margin, final_probs, rolled_back)``.
     """
@@ -214,22 +231,31 @@ def fuse_mcq_predictions(
     if not enable_fusion:
         return best_hd.answer, best_hd.margin, dict(best_hd.probs), False
 
-    if turn0.probs and best_hd.probs:
-        opts = sorted(set(turn0.probs.keys()) | set(best_hd.probs.keys()))
+    raw_hds = hd_turns if hd_turns is not None else [best_hd]
+    valid_hds = [r for r in raw_hds if r is not None and not r.invalid_format and r.probs]
+
+    if turn0.probs and valid_hds:
+        opts = sorted(set(turn0.probs.keys()) | {k for h in valid_hds for k in h.probs.keys()})
         m0 = max(0.0, float(turn0.margin))
-        mh = max(0.0, float(best_hd.margin))
-        if m0 + mh <= 1e-6:
-            alpha = 0.5
-        else:
-            alpha = mh / (m0 + mh + 1e-6)
-            alpha = max(0.15, min(0.90, alpha))
-            if mh > m0:
-                alpha = max(alpha, 0.70)
-        fused = {
-            o: (1.0 - alpha) * float(turn0.probs.get(o, 0.0)) + alpha * float(best_hd.probs.get(o, 0.0))
-            for o in opts
-        }
-        total = sum(fused.values()) or 1.0
+        w0 = (0.55 if is_global_scope else 0.35) + 0.55 * m0
+        t_hd = 1.8 if is_global_scope else 1.6
+        top2_set = {x for x in turn0.top2 if x}
+
+        fused = {o: w0 * float(turn0.probs.get(o, 0.0)) for o in opts}
+        w_total = w0
+        inv_sqrt_n = 1.0 / math.sqrt(len(valid_hds))
+
+        for h in valid_hds:
+            p_cal = _temper_probs({o: float(h.probs.get(o, 1e-9)) for o in opts}, t_hd)
+            mh_cal = _margin_from_probs(p_cal)
+            w_h = ((0.20 if is_global_scope else 0.30) + 0.55 * mh_cal) * inv_sqrt_n
+            if top2_set and h.answer not in top2_set and mh_cal < 0.70:
+                w_h *= 0.70
+            for o in opts:
+                fused[o] += w_h * p_cal[o]
+            w_total += w_h
+
+        total = sum(fused.values()) or w_total or 1.0
         fused = {o: v / total for o, v in fused.items()}
         ranked = sorted(opts, key=lambda o: fused[o], reverse=True)
         final_ans = ranked[0]
@@ -238,7 +264,8 @@ def fuse_mcq_predictions(
         rolled_back = (final_ans == turn0.answer and final_ans != best_hd.answer)
         return final_ans, round(max(0.0, p1 - p2), 6), {k: round(v, 6) for k, v in fused.items()}, rolled_back
 
-    if turn0.has_logprobs and best_hd.has_logprobs and best_hd.margin < turn0.margin * 0.75:
+    rb_ratio = 0.85 if is_global_scope else 0.75
+    if turn0.has_logprobs and best_hd.has_logprobs and best_hd.margin < turn0.margin * rb_ratio:
         return turn0.answer, turn0.margin, dict(turn0.probs), True
     return best_hd.answer, best_hd.margin, dict(best_hd.probs), False
 
@@ -248,10 +275,12 @@ def fuse_open_ended_predictions(
     best_hd: Optional[UncertaintyResult],
     *,
     enable_fusion: bool = True,
+    is_global_scope: bool = False,
 ) -> Tuple[str, float, bool]:
     """Confidence-gated acceptance or rollback for open-ended QA."""
     if best_hd is None or not best_hd.answer.strip():
         return turn0.answer, turn0.margin, True
-    if enable_fusion and turn0.has_logprobs and best_hd.has_logprobs and best_hd.margin < turn0.margin * 0.75:
+    rb_ratio = 0.85 if is_global_scope else 0.75
+    if enable_fusion and turn0.has_logprobs and best_hd.has_logprobs and best_hd.margin < turn0.margin * rb_ratio:
         return turn0.answer, turn0.margin, True
     return best_hd.answer, best_hd.margin, False

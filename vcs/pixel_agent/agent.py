@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -46,6 +47,19 @@ def _select_context_anchors(
     return [candidates[i] for i in dict.fromkeys(idxs)]
 
 
+_GLOBAL_SCOPE_RE = re.compile(
+    r"(does not appear|not appear|not shown|not mentioned|not in the video|never appear|"
+    r"which\b.{0,40}\bis not\b|sequence of events|scene orders?|chronological order|"
+    r"happens first|order of (?:the )?(?:events|scenes|actions))",
+    flags=re.IGNORECASE,
+)
+
+
+def _is_global_negation_or_order_question(question: str) -> bool:
+    """Detect global negation/absence or full-video event-ordering questions."""
+    return bool(_GLOBAL_SCOPE_RE.search(question or ""))
+
+
 def _pick_fallback_anchor(sub_text: str, coarse: AnchorSet) -> int:
     """Pick the closest anchor to the first timestamp mentioned in BM25 subtitles, else middle."""
     import re
@@ -72,7 +86,7 @@ class PixelGroundedAgent:
         mid_res_edge: int = 512,
         high_res_edge: int = 720,
         max_agent_turns: int = 3,
-        margin_threshold: float = 0.45,
+        margin_threshold: float = 0.75,
         context_anchors: int = 4,
         hw_max_images: int = 64,
         max_subtitle_chars: int = 6000,
@@ -120,6 +134,7 @@ class PixelGroundedAgent:
         context_frames: Optional[List[Tuple[float, str]]] = None,
         contrastive_hint: str = "",
         crop_label: str = "",
+        is_global_scope: bool = False,
     ) -> List[Dict[str, Any]]:
         header_lines = [
             f"Video duration: {duration_sec:.1f}s.",
@@ -127,6 +142,11 @@ class PixelGroundedAgent:
         ]
         if crop_label:
             header_lines.append(f"Note: These frames are spatially zoomed on region `{crop_label}`.")
+        if is_global_scope and context_frames:
+            header_lines.append(
+                "Note: Absence of an object in this zoomed clip does NOT mean it never appeared elsewhere "
+                "in the video; consider both Global Context Anchors and Zoomed Frames."
+            )
         if ledger_text:
             header_lines.append(f"\nPrior Evidence Ledger:\n{ledger_text}")
         if sub_text and sub_text != "No subtitles provided.":
@@ -176,13 +196,17 @@ class PixelGroundedAgent:
         is_mcq: bool,
         top2: Tuple[str, str],
         provisional_ans: str,
+        coarse_anchors: Optional[AnchorSet] = None,
+        is_global_scope: bool = False,
     ) -> str:
         id_list = ", ".join(
             f"F{i:02d}={ts:.1f}s" for i, ts in enumerate(anchors.timestamps, start=1)
         )
+        show_global = turn >= 2 and coarse_anchors is not None and bool(coarse_anchors.timestamps)
         actions_doc = (
-            '- "zoom": inspect around 1 anchor or range, e.g. {"action":"zoom","frames":[14],"reason":"..."}\n'
-            '- "compare": stitch 2-3 distant anchors, e.g. {"action":"compare","frames":[8,35],"reason":"..."}\n'
+            '- "zoom": inspect around 1 anchor or range, e.g. {"action":"zoom","frames":[14],"reason":"..."}'
+            + (' or jump globally via {"action":"zoom","frames":["G18"],"reason":"jump to another segment"}\n' if show_global else "\n")
+            + '- "compare": stitch 2-3 distant anchors, e.g. {"action":"compare","frames":[8,35],"reason":"..."}\n'
         )
         if self.enable_spatial_crop:
             actions_doc += (
@@ -198,13 +222,34 @@ class PixelGroundedAgent:
         elif provisional_ans:
             focus_line = f"Your provisional answer is `{provisional_ans}`, but visual confidence is low.\n"
 
+        if show_global and coarse_anchors is not None:
+            g_list = ", ".join(
+                f"G{i:02d}={ts:.1f}s" for i, ts in enumerate(coarse_anchors.timestamps, start=1)
+            )
+            anchor_block = (
+                f"Local Zoom Anchors (for finer zoom/crop): {id_list}\n"
+                'Global Video Timeline (use "G<id>" to jump to a DIFFERENT part of the video if this clip missed the target): '
+                f"{g_list}\n\n"
+            )
+        else:
+            anchor_block = f"Current Anchor IDs: {id_list}\n\n"
+
+        scope_line = (
+            "Global-scope question tip: prefer `compare` across 2-3 distinct Global anchors or `finish` "
+            "instead of a single narrow zoom.\n"
+            if is_global_scope
+            else ""
+        )
+
         return (
             f"[Turn {turn}/{max_turns} | Remaining frame budget: {remaining_budget}]\n"
             f"{focus_line}"
+            f"{scope_line}"
             f"Evidence Ledger:\n{ledger_text}\n\n"
-            f"Current Anchor IDs: {id_list}\n\n"
+            f"{anchor_block}"
             f"Choose the single best NEXT action to resolve your uncertainty:\n{actions_doc}\n"
-            "Return ONLY a valid JSON object (no markdown, no timestamps, only integer anchor IDs)."
+            "Return ONLY a valid JSON object (no markdown, no timestamps; use integer local IDs"
+            + (' or "G<id>" global IDs).' if show_global else ").")
         )
 
     def run(
@@ -220,6 +265,7 @@ class PixelGroundedAgent:
         opts = _detect_mcq_options(question) if is_mcq else []
         if is_mcq and not opts:
             opts = ["A", "B", "C", "D"]
+        is_global_scope = _is_global_negation_or_order_question(question)
 
         # Combine subtitles with Cross-Question Video Memory for BM25 lookup (0 GPU frames).
         combined_subs: List[Any] = list(subtitles) if isinstance(subtitles, list) else []
@@ -307,6 +353,7 @@ class PixelGroundedAgent:
         )
 
         best_hd: Optional[UncertaintyResult] = None
+        hd_results: List[UncertaintyResult] = []
         current_anchors = coarse_anchors
         current_res = res0
         active_messages = turn0_messages + [
@@ -326,6 +373,8 @@ class PixelGroundedAgent:
                     is_mcq=is_mcq,
                     top2=current_res.top2,
                     provisional_ans=current_res.answer,
+                    coarse_anchors=(coarse_anchors if turn >= 2 else None),
+                    is_global_scope=is_global_scope,
                 )
                 act_messages = active_messages + [{"role": "user", "content": act_prompt}]
                 t0 = time.time()
@@ -335,7 +384,7 @@ class PixelGroundedAgent:
                     messages=act_messages,
                     response_format={"type": "json_object"},
                     temperature=0.0,
-                    max_tokens=96,
+                    max_tokens=160,
                 )
                 _add_usage(act_resp)
                 raw_act_txt = (getattr(act_resp.choices[0].message, "content", "") or "").strip()
@@ -359,6 +408,7 @@ class PixelGroundedAgent:
                     remaining_budget,
                     turns_remaining=(self.max_agent_turns - turn + 1),
                     ledger=ledger,
+                    coarse_anchors=coarse_anchors,
                     hw_max_images=self.hw_max_images,
                     context_anchors=self.context_anchors,
                     mid_res_edge=self.mid_res_edge,
@@ -383,7 +433,12 @@ class PixelGroundedAgent:
 
                 spans_only = [(s, e) for s, e, _ in plan.intervals_with_fps]
                 iv_sub_text = retrieve_interval_subtitles(subtitles, spans_only)
-                ctx_frames = _select_context_anchors(coarse_anchors, spans_only, self.context_anchors)
+                ctx_count = (
+                    min(12, max(self.context_anchors, self.hw_max_images - len(hd_urls)))
+                    if is_global_scope
+                    else self.context_anchors
+                )
+                ctx_frames = _select_context_anchors(coarse_anchors, spans_only, ctx_count)
 
                 hd_anchors = AnchorSet(
                     data_urls=hd_urls,
@@ -418,6 +473,7 @@ class PixelGroundedAgent:
                     context_frames=ctx_frames,
                     contrastive_hint=contrastive_hint,
                     crop_label=plan.crop_region or "",
+                    is_global_scope=is_global_scope,
                 )
                 hd_resp = call_chat_with_retry(
                     self.llm_client,
@@ -466,6 +522,8 @@ class PixelGroundedAgent:
                         "resolution": plan.max_edge,
                         "crop_region": plan.crop_region,
                         "anti_revisit": plan.anti_revisit_applied,
+                        "timestamp_recovered": plan.timestamp_recovered,
+                        "global_jump": plan.global_jump_applied,
                         "frames_used": frames_new,
                         "candidate_answer": res_t.answer,
                         "margin": res_t.margin,
@@ -480,6 +538,7 @@ class PixelGroundedAgent:
                     )
 
                 if not res_t.invalid_format:
+                    hd_results.append(res_t)
                     if best_hd is None or res_t.margin >= best_hd.margin:
                         best_hd = res_t
                 current_anchors = hd_anchors
@@ -498,11 +557,18 @@ class PixelGroundedAgent:
             final_margin = res0.margin
         elif is_mcq:
             final_answer, final_margin, final_probs, rolled_back = fuse_mcq_predictions(
-                res0, best_hd, enable_fusion=self.enable_confidence_fusion
+                res0,
+                best_hd,
+                enable_fusion=self.enable_confidence_fusion,
+                hd_turns=hd_results,
+                is_global_scope=is_global_scope,
             )
         else:
             final_answer, final_margin, rolled_back = fuse_open_ended_predictions(
-                res0, best_hd, enable_fusion=self.enable_confidence_fusion
+                res0,
+                best_hd,
+                enable_fusion=self.enable_confidence_fusion,
+                is_global_scope=is_global_scope,
             )
 
         if not actions_taken:

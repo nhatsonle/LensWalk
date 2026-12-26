@@ -43,7 +43,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--mid_res_edge", type=int, default=512)
     p.add_argument("--high_res_edge", type=int, default=720)
     p.add_argument("--max_agent_turns", type=int, default=3)
-    p.add_argument("--margin_threshold", type=float, default=0.45)
+    p.add_argument("--margin_threshold", type=float, default=0.75)
     p.add_argument("--context_anchors", type=int, default=4)
     p.add_argument("--hw_max_images", type=int, default=64)
     p.add_argument("--max_subtitle_chars", type=int, default=6000)

@@ -892,7 +892,7 @@ def build_mode_command(args: argparse.Namespace, which: str) -> List[str]:
             "--max_agent_turns",
             str(getattr(args, "pixel_max_turns", 3)),
             "--margin_threshold",
-            str(getattr(args, "pixel_margin_threshold", 0.45)),
+            str(getattr(args, "pixel_margin_threshold", 0.75)),
             "--context_anchors",
             str(getattr(args, "pixel_context_anchors", 4)),
             "--data_start",
@@ -1527,7 +1527,7 @@ def _add_run_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--pixel_total_budget", type=int, default=96)
     p.add_argument("--pixel_coarse_frames", type=int, default=48)
     p.add_argument("--pixel_max_turns", type=int, default=3)
-    p.add_argument("--pixel_margin_threshold", type=float, default=0.45)
+    p.add_argument("--pixel_margin_threshold", type=float, default=0.75)
     p.add_argument("--pixel_context_anchors", type=int, default=4)
     p.add_argument("--enable_logprob_gate", type=_str2bool, default=True)
     p.add_argument("--enable_contrastive_prompt", type=_str2bool, default=True)
