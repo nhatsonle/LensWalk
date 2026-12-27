@@ -386,28 +386,29 @@ def main() -> None:
     target_g3 = coarse_48.timestamps[2]
     assert plan_gj.global_jump_applied is True and gj_s <= target_g3 <= gj_e, plan_gj
 
-    # 8c: Calibrated fusion rolls back off-top2 moderate HD (idx=65) & preserves strong in-top2 rescue (idx=22)
-    t0_65 = UncertaintyResult(
-        answer="B", raw_text="B", margin=0.32, has_logprobs=True,
-        probs={"A": 0.23, "B": 0.55, "C": 0.10, "D": 0.06, "E": 0.06}, top2=("B", "A"),
-    )
-    hd_65 = UncertaintyResult(
-        answer="C", raw_text="C", margin=0.57, has_logprobs=True,
-        probs={"A": 0.06, "B": 0.13, "C": 0.70, "D": 0.06, "E": 0.05}, top2=("C", "B"),
-    )
-    ans_65, _, _, rb_65 = fuse_mcq_predictions(t0_65, hd_65, enable_fusion=True, hd_turns=[hd_65], is_global_scope=False)
-    assert ans_65 == "B" and rb_65 is True, (ans_65, rb_65)
+    # 8c: v1.2 Peak-Confidence Turn Selection & safety rollback
+    # Pattern 1 (idx=49): T0=C(0.56), T1=C(0.57), T2=C(0.60), T3=B(0.77) -> selects T3=B
+    t0_49 = UncertaintyResult(answer="C", raw_text="C", margin=0.56, has_logprobs=True, probs={"B": 0.15, "C": 0.71, "A": 0.14}, top2=("C", "B"))
+    t1_49 = UncertaintyResult(answer="C", raw_text="C", margin=0.57, has_logprobs=True, probs={"B": 0.14, "C": 0.71, "A": 0.15}, top2=("C", "A"))
+    t2_49 = UncertaintyResult(answer="C", raw_text="C", margin=0.60, has_logprobs=True, probs={"B": 0.12, "C": 0.72, "A": 0.16}, top2=("C", "A"))
+    t3_49 = UncertaintyResult(answer="B", raw_text="B", margin=0.77, has_logprobs=True, probs={"B": 0.87, "C": 0.10, "A": 0.03}, top2=("B", "C"))
+    ans_49, m_49, _, rb_49 = fuse_mcq_predictions(t0_49, t3_49, enable_fusion=True, hd_turns=[t1_49, t2_49, t3_49])
+    assert ans_49 == "B" and m_49 == 0.77 and rb_49 is False, (ans_49, m_49, rb_49)
 
-    t0_22 = UncertaintyResult(
-        answer="C", raw_text="C", margin=0.04, has_logprobs=True,
-        probs={"A": 0.08, "B": 0.08, "C": 0.40, "D": 0.08, "E": 0.36}, top2=("C", "E"),
-    )
-    hd_22 = UncertaintyResult(
-        answer="E", raw_text="E", margin=0.985, has_logprobs=True,
-        probs={"A": 0.002, "B": 0.002, "C": 0.005, "D": 0.001, "E": 0.99}, top2=("E", "C"),
-    )
-    ans_22, _, _, rb_22 = fuse_mcq_predictions(t0_22, hd_22, enable_fusion=True, hd_turns=[hd_22], is_global_scope=False)
-    assert ans_22 == "E" and rb_22 is False, (ans_22, rb_22)
+    # Pattern 2 (idx=32): T0=E(0.09), T1=B(0.44), T2=E(0.43) -> Peak-Confidence keeps T1=B; ablation(False) takes last_hd T2=E
+    t0_32 = UncertaintyResult(answer="E", raw_text="E", margin=0.09, has_logprobs=True, probs={"B": 0.35, "E": 0.44, "A": 0.21}, top2=("E", "B"))
+    t1_32 = UncertaintyResult(answer="B", raw_text="B", margin=0.44, has_logprobs=True, probs={"B": 0.67, "E": 0.23, "A": 0.10}, top2=("B", "E"))
+    t2_32 = UncertaintyResult(answer="E", raw_text="E", margin=0.43, has_logprobs=True, probs={"E": 0.66, "B": 0.23, "A": 0.11}, top2=("E", "B"))
+    ans_32, _, _, rb_32 = fuse_mcq_predictions(t0_32, t1_32, enable_fusion=True, hd_turns=[t1_32, t2_32])
+    ans_32_last, _, _, rb_32_last = fuse_mcq_predictions(t0_32, t1_32, enable_fusion=False, hd_turns=[t1_32, t2_32])
+    assert ans_32 == "B" and rb_32 is False, (ans_32, rb_32)
+    assert ans_32_last == "E" and rb_32_last is False, (ans_32_last, rb_32_last)
+
+    # Pattern 3: Weak-HD rollback (0.20 < 0.75 * 0.40) -> rolls back cleanly to T0=B
+    t0_rb = UncertaintyResult(answer="B", raw_text="B", margin=0.40, has_logprobs=True, probs={"B": 0.60, "C": 0.20, "A": 0.20}, top2=("B", "C"))
+    t1_rb = UncertaintyResult(answer="C", raw_text="C", margin=0.20, has_logprobs=True, probs={"C": 0.45, "B": 0.25, "A": 0.30}, top2=("C", "A"))
+    ans_rb, m_rb, _, rb_rb = fuse_mcq_predictions(t0_rb, t1_rb, enable_fusion=True, hd_turns=[t1_rb])
+    assert ans_rb == "B" and m_rb == 0.40 and rb_rb is True, (ans_rb, m_rb, rb_rb)
 
     # 8d: End-to-end Turn-2 action prompt includes Global Video Timeline & G01=
     c8 = _ScenarioFakeCompletions("compare_crop")

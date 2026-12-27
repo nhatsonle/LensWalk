@@ -234,17 +234,9 @@ class PixelGroundedAgent:
         else:
             anchor_block = f"Current Anchor IDs: {id_list}\n\n"
 
-        scope_line = (
-            "Global-scope question tip: prefer `compare` across 2-3 distinct Global anchors or `finish` "
-            "instead of a single narrow zoom.\n"
-            if is_global_scope
-            else ""
-        )
-
         return (
             f"[Turn {turn}/{max_turns} | Remaining frame budget: {remaining_budget}]\n"
             f"{focus_line}"
-            f"{scope_line}"
             f"Evidence Ledger:\n{ledger_text}\n\n"
             f"{anchor_block}"
             f"Choose the single best NEXT action to resolve your uncertainty:\n{actions_doc}\n"

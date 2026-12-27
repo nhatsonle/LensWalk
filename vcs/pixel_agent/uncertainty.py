@@ -199,21 +199,6 @@ def evaluate_open_ended_response(resp: Any) -> UncertaintyResult:
     )
 
 
-def _temper_probs(probs: Dict[str, float], temperature: float) -> Dict[str, float]:
-    """Soften overconfident HD probabilities via temperature scaling."""
-    inv_t = 1.0 / max(0.5, float(temperature))
-    raw = {k: max(float(v), 1e-9) ** inv_t for k, v in probs.items()}
-    total = sum(raw.values()) or 1.0
-    return {k: v / total for k, v in raw.items()}
-
-
-def _margin_from_probs(probs: Dict[str, float]) -> float:
-    vals = sorted((float(v) for v in probs.values()), reverse=True)
-    if not vals:
-        return 0.0
-    return max(0.0, min(1.0, vals[0] - (vals[1] if len(vals) > 1 else 0.0)))
-
-
 def fuse_mcq_predictions(
     turn0: UncertaintyResult,
     best_hd: Optional[UncertaintyResult],
@@ -222,52 +207,30 @@ def fuse_mcq_predictions(
     hd_turns: Optional[Sequence[UncertaintyResult]] = None,
     is_global_scope: bool = False,
 ) -> Tuple[str, float, Dict[str, float], bool]:
-    """Confidence-gated fusion of Turn-0 and tempered HD MCQ distributions.
+    """Peak-Confidence Turn Selection with confidence-gated rollback to Turn 0.
 
     Returns ``(final_answer, final_margin, final_probs, rolled_back)``.
     """
     if best_hd is None or best_hd.invalid_format or not best_hd.answer:
         return turn0.answer, turn0.margin, dict(turn0.probs), True
-    if not enable_fusion:
-        return best_hd.answer, best_hd.margin, dict(best_hd.probs), False
 
     raw_hds = hd_turns if hd_turns is not None else [best_hd]
-    valid_hds = [r for r in raw_hds if r is not None and not r.invalid_format and r.probs]
+    valid_hds = [r for r in raw_hds if r is not None and not r.invalid_format and r.answer]
+    if not valid_hds:
+        return turn0.answer, turn0.margin, dict(turn0.probs), True
 
-    if turn0.probs and valid_hds:
-        opts = sorted(set(turn0.probs.keys()) | {k for h in valid_hds for k in h.probs.keys()})
-        m0 = max(0.0, float(turn0.margin))
-        w0 = (0.55 if is_global_scope else 0.35) + 0.55 * m0
-        t_hd = 1.8 if is_global_scope else 1.6
-        top2_set = {x for x in turn0.top2 if x}
+    if not enable_fusion:
+        last_hd = valid_hds[-1]
+        return last_hd.answer, last_hd.margin, dict(last_hd.probs), False
 
-        fused = {o: w0 * float(turn0.probs.get(o, 0.0)) for o in opts}
-        w_total = w0
-        inv_sqrt_n = 1.0 / math.sqrt(len(valid_hds))
-
-        for h in valid_hds:
-            p_cal = _temper_probs({o: float(h.probs.get(o, 1e-9)) for o in opts}, t_hd)
-            mh_cal = _margin_from_probs(p_cal)
-            w_h = ((0.20 if is_global_scope else 0.30) + 0.55 * mh_cal) * inv_sqrt_n
-            if top2_set and h.answer not in top2_set and mh_cal < 0.70:
-                w_h *= 0.70
-            for o in opts:
-                fused[o] += w_h * p_cal[o]
-            w_total += w_h
-
-        total = sum(fused.values()) or w_total or 1.0
-        fused = {o: v / total for o, v in fused.items()}
-        ranked = sorted(opts, key=lambda o: fused[o], reverse=True)
-        final_ans = ranked[0]
-        p1 = fused[ranked[0]]
-        p2 = fused[ranked[1]] if len(ranked) > 1 else 0.0
-        rolled_back = (final_ans == turn0.answer and final_ans != best_hd.answer)
-        return final_ans, round(max(0.0, p1 - p2), 6), {k: round(v, 6) for k, v in fused.items()}, rolled_back
+    best_margin = max(float(r.margin) for r in valid_hds)
+    top_candidates = [r for r in valid_hds if float(r.margin) == best_margin]
+    peak_hd = best_hd if best_hd in top_candidates else top_candidates[-1]
 
     rb_ratio = 0.85 if is_global_scope else 0.75
-    if turn0.has_logprobs and best_hd.has_logprobs and best_hd.margin < turn0.margin * rb_ratio:
+    if turn0.has_logprobs and peak_hd.has_logprobs and peak_hd.margin < turn0.margin * rb_ratio:
         return turn0.answer, turn0.margin, dict(turn0.probs), True
-    return best_hd.answer, best_hd.margin, dict(best_hd.probs), False
+    return peak_hd.answer, peak_hd.margin, dict(peak_hd.probs), False
 
 
 def fuse_open_ended_predictions(
