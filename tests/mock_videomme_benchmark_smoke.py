@@ -25,6 +25,7 @@ from eval.run_videomme_benchmark import (  # noqa: E402
     compare_runs,
     export_lenswalk_jsonl,
     generate_report,
+    partition_jsonl_by_video_batches,
     select_stratified_subset,
 )
 
@@ -334,6 +335,42 @@ def main() -> None:
     except ImportError:
         pass
     print("[PASS] 6. Generated CLI commands validated against multi_agent and baseline parsers")
+
+    # 7. Verify disk-safe video batch partitioning & --batch_videos CLI flag parsing
+    with tempfile.TemporaryDirectory() as tmp_str:
+        b_jsonl = Path(tmp_str) / "batch_test.jsonl"
+        sample_rows = [
+            {"id": "q0", "videoID": "v1", "video_path": "v1.mp4"},
+            {"id": "q1", "videoID": "v1", "video_path": "v1.mp4"},
+            {"id": "q2", "videoID": "v2", "video_path": "v2.mp4"},
+            {"id": "q3", "videoID": "v2", "video_path": "v2.mp4"},
+            {"id": "q4", "videoID": "v3", "video_path": "v3.mp4"},
+            {"id": "q5", "videoID": "v4", "video_path": "v4.mp4"},
+            {"id": "q6", "videoID": "v4", "video_path": "v4.mp4"},
+        ]
+        b_jsonl.write_text("\n".join(json.dumps(r) for r in sample_rows) + "\n", encoding="utf-8")
+        batches = partition_jsonl_by_video_batches(b_jsonl, 0, -1, max_videos_per_batch=2)
+        assert batches == [
+            (0, 4, ["v1", "v2"], ["v1.mp4", "v2.mp4"]),
+            (4, 7, ["v3", "v4"], ["v3.mp4", "v4.mp4"]),
+        ], batches
+        sub_batches = partition_jsonl_by_video_batches(b_jsonl, 1, 6, max_videos_per_batch=2)
+        assert sub_batches == [
+            (1, 4, ["v1", "v2"], ["v1.mp4", "v2.mp4"]),
+            (4, 6, ["v3", "v4"], ["v3.mp4", "v4.mp4"]),
+        ], sub_batches
+
+    b_vmme = build_videomme_arg_parser().parse_args([
+        "run", "--mode", "pixel_agent", "--batch_videos", "40", "--batch_delete_videos", "True",
+    ])
+    assert b_vmme.batch_videos == 40 and b_vmme.batch_delete_videos is True
+    from eval.run_longvideo_benchmarks import build_arg_parser as build_lvb_arg_parser
+
+    b_lvb = build_lvb_arg_parser().parse_args([
+        "run", "--benchmark", "lvbench", "--mode", "pixel_agent", "--batch_videos", "15", "--batch_delete_videos", "True",
+    ])
+    assert b_lvb.batch_videos == 15 and b_lvb.batch_delete_videos is True
+    print("[PASS] 7. Disk-safe video batch partitioning & --batch_videos CLI flags verified")
 
 
 if __name__ == "__main__":

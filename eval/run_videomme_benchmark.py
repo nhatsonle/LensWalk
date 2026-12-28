@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import io
 import json
 import os
@@ -964,16 +965,78 @@ def build_mode_command(args: argparse.Namespace, which: str) -> List[str]:
     raise ValueError(f"Unsupported run mode: {which}")
 
 
-def run_single_mode(args: argparse.Namespace, which: str) -> Path:
-    """Invoke either ``infer_bench_multi_agent.py`` or ``infer_bench_summ_vcs.py``."""
-    env = _build_subprocess_env()
-    if getattr(args, "mllm_backend", ""):
-        env["MLLM_BACKEND"] = args.mllm_backend
-    elif not env.get("MLLM_BACKEND"):
-        env["MLLM_BACKEND"] = args.model_name_or_path
-    if getattr(args, "llm_backend", "auto") != "auto":
-        env["LENSWALK_LLM_BACKEND"] = str(args.llm_backend)
+def partition_jsonl_by_video_batches(
+    jsonl_path: Path,
+    data_start: int,
+    data_end: int,
+    max_videos_per_batch: int,
+) -> List[Tuple[int, int, List[str], List[str]]]:
+    """Split JSONL row indices ``[data_start, data_end)`` into video-grouped batches.
 
+    Never splits consecutive questions belonging to the same video across batches.
+    Returns list of ``(b_start, b_end, batch_video_ids, batch_rel_paths)``.
+    """
+    rows: List[Dict[str, Any]] = []
+    with Path(jsonl_path).open("r", encoding="utf-8") as f:
+        for line in f:
+            s = line.strip()
+            if s:
+                rows.append(json.loads(s))
+    if not rows:
+        return []
+
+    start = max(0, int(data_start))
+    end = len(rows) if int(data_end) <= 0 else min(len(rows), int(data_end))
+    if start >= end:
+        return []
+
+    cap = max(1, int(max_videos_per_batch))
+    # Group contiguous runs sharing the same video so same-video QA stay together.
+    groups: List[Tuple[int, int, str, str]] = []
+    idx = start
+    while idx < end:
+        row = rows[idx]
+        rel = str(row.get("video_path") or "").strip()
+        vid = str(row.get("videoID") or (Path(rel).stem if rel else row.get("video_id") or "")).strip()
+        if not rel:
+            rel = f"{vid}.mp4"
+        g_end = idx + 1
+        while g_end < end:
+            r2 = rows[g_end]
+            rel2 = str(r2.get("video_path") or "").strip()
+            vid2 = str(r2.get("videoID") or (Path(rel2).stem if rel2 else r2.get("video_id") or "")).strip()
+            if vid2 != vid:
+                break
+            g_end += 1
+        groups.append((idx, g_end, vid, rel))
+        idx = g_end
+
+    batches: List[Tuple[int, int, List[str], List[str]]] = []
+    cur_start: Optional[int] = None
+    cur_end: int = start
+    cur_vids: List[str] = []
+    cur_rels: List[str] = []
+    cur_vid_set: set[str] = set()
+    for g_start, g_end, vid, rel in groups:
+        if cur_start is not None and vid not in cur_vid_set and len(cur_vid_set) >= cap:
+            batches.append((cur_start, cur_end, cur_vids, cur_rels))
+            cur_start = None
+            cur_vids = []
+            cur_rels = []
+            cur_vid_set = set()
+        if cur_start is None:
+            cur_start = g_start
+        cur_end = g_end
+        if vid not in cur_vid_set:
+            cur_vid_set.add(vid)
+            cur_vids.append(vid)
+            cur_rels.append(rel)
+    if cur_start is not None:
+        batches.append((cur_start, cur_end, cur_vids, cur_rels))
+    return batches
+
+
+def _run_single_mode_once(args: argparse.Namespace, which: str, env: Dict[str, str]) -> Path:
     output_dir = Path(args.output_dir).resolve()
     cmd = build_mode_command(args, which)
 
@@ -1003,6 +1066,82 @@ def run_single_mode(args: argparse.Namespace, which: str) -> Path:
         return _detect_new_run_dir(runs_parent, before)
 
     raise ValueError(f"Unsupported run mode: {which}")
+
+
+def run_single_mode(args: argparse.Namespace, which: str) -> Path:
+    """Invoke a runner mode, optionally streaming/inferring/deleting videos in disk-safe batches."""
+    env = _build_subprocess_env()
+    if getattr(args, "mllm_backend", ""):
+        env["MLLM_BACKEND"] = args.mllm_backend
+    elif not env.get("MLLM_BACKEND"):
+        env["MLLM_BACKEND"] = args.model_name_or_path
+    if getattr(args, "llm_backend", "auto") != "auto":
+        env["LENSWALK_LLM_BACKEND"] = str(args.llm_backend)
+
+    batch_videos = int(getattr(args, "batch_videos", 0) or 0)
+    if (
+        batch_videos > 0
+        and which in {"pixel_agent", "uniform", "videoseek", "multi_agent"}
+        and not getattr(args, "benchmark", "")
+    ):
+        video_dir = Path(args.video_dir)
+        data_dir = Path(getattr(args, "batch_data_dir", "") or video_dir.parent)
+        dl_workers = int(getattr(args, "batch_download_workers", 3) or 3)
+        delete_after = bool(getattr(args, "batch_delete_videos", True))
+        batches = partition_jsonl_by_video_batches(
+            Path(args.jsonl_path),
+            int(args.data_start),
+            int(args.data_end),
+            batch_videos,
+        )
+        if not batches:
+            return _run_single_mode_once(args, which, env)
+
+        run_dir: Optional[Path] = (
+            Path(args.resume_log_path).resolve()
+            if (getattr(args, "resume", False) and getattr(args, "resume_log_path", ""))
+            else None
+        )
+        print(
+            f"[Batched Run: {which}] {len(batches)} batch(es) (max {batch_videos} unique videos/batch, delete_after={delete_after})",
+            flush=True,
+        )
+        for bi, (b_start, b_end, batch_vids, batch_rels) in enumerate(batches, start=1):
+            print(
+                f"[Batch {bi}/{len(batches)}] QA [{b_start}:{b_end}) | {len(batch_vids)} unique videos -> streaming download...",
+                flush=True,
+            )
+            download_videos(
+                batch_vids,
+                rows_by_vid={},
+                video_dir=video_dir,
+                data_dir=data_dir,
+                mode="hf_stream",
+                download_workers=dl_workers,
+            )
+            batch_args = copy.copy(args)
+            batch_args.data_start = b_start
+            batch_args.data_end = b_end
+            batch_args.batch_videos = 0
+            if run_dir is not None:
+                batch_args.resume = True
+                batch_args.resume_log_path = str(run_dir)
+            run_dir = _run_single_mode_once(batch_args, which, env)
+
+            if delete_after:
+                removed = 0
+                for rel in batch_rels:
+                    mp4 = video_dir / rel
+                    part = mp4.with_suffix(mp4.suffix + ".part")
+                    for target in (mp4, part):
+                        if target.exists():
+                            target.unlink(missing_ok=True)
+                            removed += 1
+                print(f"[Batch {bi}/{len(batches)}] Deleted {removed} temp video file(s) from {video_dir}", flush=True)
+        assert run_dir is not None
+        return run_dir
+
+    return _run_single_mode_once(args, which, env)
 
 
 def _load_meta_lookup(
@@ -1539,6 +1678,19 @@ def _add_run_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--max_actor_workers", type=int, default=3)
     p.add_argument("--data_start", type=int, default=0)
     p.add_argument("--data_end", type=int, default=-1)
+    p.add_argument(
+        "--batch_videos",
+        type=int,
+        default=0,
+        help="If > 0, download, infer, and delete videos in batches of N unique videos to keep /tmp disk usage bounded.",
+    )
+    p.add_argument(
+        "--batch_data_dir",
+        default="",
+        help="Cache dir for chunk index during batched downloads (defaults to parent of --video_dir).",
+    )
+    p.add_argument("--batch_download_workers", type=int, default=3)
+    p.add_argument("--batch_delete_videos", type=_str2bool, default=True)
     p.add_argument("--output_dir", default="results")
     p.add_argument("--custom_name", default="videomme")
     p.add_argument("--resume", type=_str2bool, default=False)

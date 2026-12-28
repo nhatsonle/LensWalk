@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import argparse
+import copy
+import io
 import json
 import os
 import random
@@ -27,6 +29,7 @@ from eval.run_videomme_benchmark import (
     _str2bool,
     build_mode_command,
     compare_runs,
+    partition_jsonl_by_video_batches,
     run_single_mode,
 )
 
@@ -580,7 +583,7 @@ def download_lvbench_videos(
 
     def _stream_chunk(chunk_name: str, items: List[Tuple[str, str]]) -> List[str]:
         url = f"https://huggingface.co/datasets/{video_repo}/resolve/main/{chunk_name}"
-        rf = RemoteRangeFile(url)
+        rf = io.BufferedReader(RemoteRangeFile(url), buffer_size=4 * 1024 * 1024)
         done: List[str] = []
         with zipfile.ZipFile(rf) as zf:
             for vid, member in items:
@@ -970,20 +973,91 @@ def _cmd_prepare(args: argparse.Namespace) -> Path:
     raise ValueError(f"Unsupported benchmark: {bench}")
 
 
+def _run_longvideo_mode(args: argparse.Namespace, which: str) -> Path:
+    batch_videos = int(getattr(args, "batch_videos", 0) or 0)
+    if batch_videos <= 0 or which not in {"pixel_agent", "uniform", "videoseek", "multi_agent"}:
+        return run_single_mode(args, which)
+
+    video_dir = Path(args.video_dir)
+    data_dir = Path(getattr(args, "batch_data_dir", "") or video_dir.parent)
+    dl_workers = int(getattr(args, "batch_download_workers", 3) or 3)
+    delete_after = bool(getattr(args, "batch_delete_videos", True))
+    batches = partition_jsonl_by_video_batches(
+        Path(args.jsonl_path),
+        int(args.data_start),
+        int(args.data_end),
+        batch_videos,
+    )
+    if not batches:
+        return run_single_mode(args, which)
+
+    run_dir: Optional[Path] = (
+        Path(args.resume_log_path).resolve()
+        if (getattr(args, "resume", False) and getattr(args, "resume_log_path", ""))
+        else None
+    )
+    print(
+        f"[Batched Run: {args.benchmark}/{which}] {len(batches)} batch(es) "
+        f"(max {batch_videos} unique videos/batch, delete_after={delete_after})",
+        flush=True,
+    )
+    for bi, (b_start, b_end, batch_vids, batch_rels) in enumerate(batches, start=1):
+        print(
+            f"[Batch {bi}/{len(batches)}] QA [{b_start}:{b_end}) | {len(batch_vids)} unique videos -> downloading...",
+            flush=True,
+        )
+        if args.benchmark == "lvbench":
+            download_lvbench_videos(
+                batch_vids,
+                video_dir=video_dir,
+                data_dir=data_dir,
+                video_repo=getattr(args, "lvbench_video_repo", LVBENCH_VIDEO_REPO),
+                download_workers=dl_workers,
+            )
+        else:
+            download_longvideobench_videos(
+                batch_rels,
+                video_dir=video_dir,
+                repo_id=getattr(args, "lvb_repo", LVB_DEFAULT_REPO),
+                workers=dl_workers,
+            )
+        batch_args = copy.copy(args)
+        batch_args.data_start = b_start
+        batch_args.data_end = b_end
+        batch_args.batch_videos = 0
+        if run_dir is not None:
+            batch_args.resume = True
+            batch_args.resume_log_path = str(run_dir)
+        run_dir = run_single_mode(batch_args, which)
+
+        if delete_after:
+            removed = 0
+            for rel in batch_rels:
+                mp4 = video_dir / rel
+                part = mp4.with_suffix(mp4.suffix + ".part")
+                for target in (mp4, part):
+                    if target.exists():
+                        target.unlink(missing_ok=True)
+                        removed += 1
+            print(f"[Batch {bi}/{len(batches)}] Deleted {removed} temp video file(s) from {video_dir}", flush=True)
+    assert run_dir is not None
+    return run_dir
+
+
 def _cmd_run(args: argparse.Namespace) -> Tuple[Optional[Path], Optional[Path]]:
     ma_dir: Optional[Path] = None
     bl_dir: Optional[Path] = None
     extra_dirs: List[Path] = []
     if args.mode in {"uniform", "all"}:
-        extra_dirs.append(run_single_mode(args, "uniform"))
+        extra_dirs.append(_run_longvideo_mode(args, "uniform"))
     if args.mode in {"videoseek", "all"}:
-        extra_dirs.append(run_single_mode(args, "videoseek"))
+        extra_dirs.append(_run_longvideo_mode(args, "videoseek"))
     if args.mode in {"pixel_agent", "all"}:
-        extra_dirs.append(run_single_mode(args, "pixel_agent"))
+        extra_dirs.append(_run_longvideo_mode(args, "pixel_agent"))
     if args.mode in {"multi_agent", "both", "all"}:
-        ma_dir = run_single_mode(args, "multi_agent")
+        ma_dir = _run_longvideo_mode(args, "multi_agent")
     if args.mode in {"baseline", "both", "all"}:
-        bl_dir = run_single_mode(args, "baseline")
+        bl_dir = _run_longvideo_mode(args, "baseline")
     if ma_dir is None and bl_dir is None and extra_dirs:
         return extra_dirs[0], None
     return ma_dir, bl_dir
