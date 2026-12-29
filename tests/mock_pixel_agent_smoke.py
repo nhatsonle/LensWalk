@@ -428,7 +428,30 @@ def main() -> None:
     t2_prompts = [p for p in c8.seen_prompts if "[Turn 2/" in p]
     assert t2_prompts and "Global Video Timeline" in t2_prompts[0] and "G01=" in t2_prompts[0], c8.seen_prompts
     assert "timestamp_recovered" in o8["tool_call_logs"][0] and "global_jump" in o8["tool_call_logs"][0]
-    print("[PASS] Case 8 (v1.1: timestamp recovery, G-jump, calibrated fusion rollback/rescue, Turn-2 global timeline)")
+
+    # 8e: v1.3 compare cap (<=2 dense spans, <=24.5s each), expanded global scope regex & parity defaults
+    plan_cmp = AdaptiveFPSSolver.resolve_action(
+        {"action": "compare", "frames": [5, 25, 45]},
+        coarse_48,
+        48,
+        3,
+        empty_ledger,
+    )
+    assert plan_cmp.action == "compare" and len(plan_cmp.intervals_with_fps) == 2, plan_cmp
+    for cs, ce, _ in plan_cmp.intervals_with_fps:
+        assert (ce - cs) <= 24.5, (cs, ce)
+    from vcs.pixel_agent.agent import _is_global_negation_or_order_question
+
+    assert _is_global_negation_or_order_question("What is the main topic of this video?") is True
+    assert _is_global_negation_or_order_question("How many times does the bell ring?") is True
+    default_agent = PixelGroundedAgent(llm_client=SimpleNamespace(), model_name="mock-vlm")
+    assert (
+        default_agent.total_frame_budget == 96
+        and default_agent.coarse_frames == 48
+        and default_agent.max_agent_turns == 3
+        and default_agent.margin_threshold == 0.75
+    )
+    print("[PASS] Case 8 (v1.1-v1.3: timestamp recovery, G-jump, peak-confidence selection, 2-span compare cap, global scope)")
 
 
 if __name__ == "__main__":

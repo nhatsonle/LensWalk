@@ -340,8 +340,8 @@ class AdaptiveFPSSolver:
 
         if act == "compare" and len(specs) >= 2:
             raw_spans: List[Tuple[float, float]] = []
-            for t_j, d_j, _ in specs[:3]:
-                r_j = _clip_val(0.5 * d_j, 4.0, 20.0)
+            for t_j, d_j, _ in specs[:2]:
+                r_j = _clip_val(0.35 * d_j, 4.0, 12.0)
                 raw_spans.append((max(0.0, t_j - r_j), min(dur, t_j + r_j)))
             spans = _merge_tuples(raw_spans, gap_tol=1.0)
         else:
