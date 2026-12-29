@@ -50,8 +50,7 @@ def _select_context_anchors(
 _GLOBAL_SCOPE_RE = re.compile(
     r"(does not appear|not appear|not shown|not mentioned|not in the video|never appear|"
     r"which\b.{0,40}\bis not\b|sequence of events|scene orders?|chronological order|"
-    r"happens first|order of (?:the )?(?:events|scenes|actions)|"
-    r"main topic|main theme|primarily about|overall|summarize|summary|how many times|total number of)",
+    r"happens first|order of (?:the )?(?:events|scenes|actions))",
     flags=re.IGNORECASE,
 )
 
@@ -205,11 +204,9 @@ class PixelGroundedAgent:
         )
         show_global = turn >= 2 and coarse_anchors is not None and bool(coarse_anchors.timestamps)
         actions_doc = (
-            '- "zoom" (preferred for verifying specific objects, actions, events, or text): inspect around 1 anchor or range, '
-            'e.g. {"action":"zoom","frames":[14],"reason":"..."}'
+            '- "zoom": inspect around 1 anchor or range, e.g. {"action":"zoom","frames":[14],"reason":"..."}'
             + (' or jump globally via {"action":"zoom","frames":["G18"],"reason":"jump to another segment"}\n' if show_global else "\n")
-            + '- "compare" (ONLY when the question explicitly compares two distant moments or asks chronological order; pick at most 2 anchors): '
-            'e.g. {"action":"compare","frames":[8,35],"reason":"..."}\n'
+            + '- "compare": stitch 2-3 distant anchors, e.g. {"action":"compare","frames":[8,35],"reason":"..."}\n'
         )
         if self.enable_spatial_crop:
             actions_doc += (
@@ -217,7 +214,7 @@ class PixelGroundedAgent:
                 '(region in ["top_left","top_right","bottom_left","bottom_right","center"]), '
                 'e.g. {"action":"crop","frame":14,"region":"top_right","reason":"..."}\n'
             )
-        actions_doc += '- "finish": stop if current pixels already suffice or a high-level/global question is best answered from the overview, e.g. {"action":"finish","reason":"..."}'
+        actions_doc += '- "finish": stop if current pixels already suffice, e.g. {"action":"finish","reason":"..."}'
 
         focus_line = ""
         if is_mcq and self.enable_contrastive_prompt and top2[0] and top2[1]:
@@ -430,7 +427,7 @@ class PixelGroundedAgent:
                 iv_sub_text = retrieve_interval_subtitles(subtitles, spans_only)
                 ctx_count = (
                     min(12, max(self.context_anchors, self.hw_max_images - len(hd_urls)))
-                    if (is_global_scope or plan.action == "compare")
+                    if is_global_scope
                     else self.context_anchors
                 )
                 ctx_frames = _select_context_anchors(coarse_anchors, spans_only, ctx_count)
@@ -468,7 +465,7 @@ class PixelGroundedAgent:
                     context_frames=ctx_frames,
                     contrastive_hint=contrastive_hint,
                     crop_label=plan.crop_region or "",
-                    is_global_scope=(is_global_scope or plan.action == "compare"),
+                    is_global_scope=is_global_scope,
                 )
                 hd_resp = call_chat_with_retry(
                     self.llm_client,
