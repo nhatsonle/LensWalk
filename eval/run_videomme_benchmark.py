@@ -914,6 +914,7 @@ def build_mode_command(args: argparse.Namespace, which: str) -> List[str]:
             "enable_spatial_crop",
             "enable_confidence_fusion",
             "enable_cross_question_memory",
+            "enable_hybrid_context",
         ):
             if hasattr(args, flag):
                 cmd.extend([f"--{flag}", str(bool(getattr(args, flag)))])
@@ -1674,6 +1675,7 @@ def _add_run_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--enable_spatial_crop", type=_str2bool, default=True)
     p.add_argument("--enable_confidence_fusion", type=_str2bool, default=True)
     p.add_argument("--enable_cross_question_memory", type=_str2bool, default=True)
+    p.add_argument("--enable_hybrid_context", type=_str2bool, default=True)
     p.add_argument("--workers", type=int, default=2)
     p.add_argument("--max_actor_workers", type=int, default=3)
     p.add_argument("--data_start", type=int, default=0)

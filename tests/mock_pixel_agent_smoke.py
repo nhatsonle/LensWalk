@@ -430,6 +430,81 @@ def main() -> None:
     assert "timestamp_recovered" in o8["tool_call_logs"][0] and "global_jump" in o8["tool_call_logs"][0]
     print("[PASS] Case 8 (v1.1: timestamp recovery, G-jump, calibrated fusion rollback/rescue, Turn-2 global timeline)")
 
+    # Case 9: Hybrid-Resolution Global-Preserving Context (interleaved Gxx + Fxx [HD] & dual subtitles)
+    import re as _re
+
+    sample_subs = [
+        {"start": 0.0, "end": 4.0, "line": "Intro talks about the golden key hidden early in the room."},
+        {"start": 8.0, "end": 16.0, "line": "Zoomed clip mentions the green sign on the cabinet."},
+        {"start": 24.0, "end": 29.0, "line": "Ending confirms the blue vault door is locked."},
+    ]
+
+    # 9a: enable_hybrid_context=True fills unused slots up to hw_max_images with chronological Gxx + Fxx [HD]
+    c9_on = _ScenarioFakeCompletions("zoom_flip")
+    a9_on = PixelGroundedAgent(
+        llm_client=SimpleNamespace(chat=SimpleNamespace(completions=c9_on)),
+        model_name="mock-vlm",
+        total_frame_budget=40,
+        coarse_frames=16,
+        coarse_max_edge=128,
+        mid_res_edge=256,
+        high_res_edge=320,
+        max_agent_turns=1,
+        margin_threshold=0.75,
+        context_anchors=2,
+        hw_max_images=24,
+        enable_hybrid_context=True,
+    )
+    o9_on = a9_on.run(
+        question="What color sign is on the cabinet and what about the golden key?\nOptions: A. Red, B. Green, C. Black, D. White",
+        video_path=video_path,
+        subtitles=sample_subs,
+        session_id="c9_on",
+    )
+    hd_prompt_on = [p for p in c9_on.seen_prompts if "Hybrid-Resolution Chronological Timeline" in p]
+    assert hd_prompt_on, f"Expected hybrid timeline header, got: {c9_on.seen_prompts}"
+    p9 = hd_prompt_on[0]
+    labels_on = _re.findall(r"(G\d{2}|F\d{2})\s+\[(\d+\.\d+)s(?:\s+HD)?\]", p9)
+    ts_on = [float(t) for _, t in labels_on]
+    g_cnt = sum(1 for lbl, _ in labels_on if lbl.startswith("G"))
+    f_cnt = sum(1 for lbl, _ in labels_on if lbl.startswith("F"))
+    assert g_cnt > 2, f"Expected >2 global context anchors reused under hybrid mode, got {g_cnt}"
+    assert f_cnt > 0 and (g_cnt + f_cnt) <= 24, f"Exceeded hw_max_images=24: g={g_cnt}, f={f_cnt}"
+    assert ts_on == sorted(ts_on), f"Hybrid timeline timestamps not non-decreasing: {ts_on}"
+    assert "[Zoomed Clip Subtitles]" in p9 and "[Global Relevant Subtitles (BM25)]" in p9, p9
+    assert o9_on["tool_call_logs"][0]["total_prompt_images"] == (g_cnt + f_cnt) <= 24, o9_on["tool_call_logs"][0]
+    assert o9_on["tool_call_logs"][0]["context_frames_reused"] == g_cnt, o9_on["tool_call_logs"][0]
+
+    # 9b: enable_hybrid_context=False keeps legacy two-block format & <= context_anchors cap
+    c9_off = _ScenarioFakeCompletions("zoom_flip")
+    a9_off = PixelGroundedAgent(
+        llm_client=SimpleNamespace(chat=SimpleNamespace(completions=c9_off)),
+        model_name="mock-vlm",
+        total_frame_budget=40,
+        coarse_frames=16,
+        coarse_max_edge=128,
+        mid_res_edge=256,
+        high_res_edge=320,
+        max_agent_turns=1,
+        margin_threshold=0.75,
+        context_anchors=2,
+        hw_max_images=24,
+        enable_hybrid_context=False,
+    )
+    o9_off = a9_off.run(
+        question="What color sign is on the cabinet?\nOptions: A. Red, B. Green, C. Black, D. White",
+        video_path=video_path,
+        subtitles=sample_subs,
+        session_id="c9_off",
+    )
+    hd_prompt_off = [p for p in c9_off.seen_prompts if "[Global Context Anchors (low-res reference)]" in p]
+    assert hd_prompt_off, f"Expected legacy Global Context Anchors header, got: {c9_off.seen_prompts}"
+    ctx_cnt_off = len(_re.findall(r"CTX\s+\[\d+\.\d+s\]", hd_prompt_off[0]))
+    assert ctx_cnt_off <= 2, f"Legacy mode exceeded context_anchors=2: got {ctx_cnt_off}"
+    assert "Hybrid-Resolution Chronological Timeline" not in hd_prompt_off[0]
+    assert o9_off["tool_call_logs"][0]["context_frames_reused"] == ctx_cnt_off
+    print(f"[PASS] Case 9 (Hybrid-Resolution Context: on={g_cnt}G+{f_cnt}HD interleaved + dual subs; off={ctx_cnt_off}CTX legacy)")
+
 
 if __name__ == "__main__":
     main()

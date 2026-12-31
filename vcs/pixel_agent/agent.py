@@ -29,22 +29,63 @@ def _select_context_anchors(
     coarse: AnchorSet,
     exclude_intervals: List[Tuple[float, float]],
     max_count: int,
-) -> List[Tuple[float, str]]:
-    """Select up to ``max_count`` evenly spaced Turn-0 context anchors outside zoomed spans."""
+    *,
+    allow_empty_if_covered: bool = False,
+) -> List[Tuple[int, float, str]]:
+    """Select up to ``max_count`` evenly spaced Turn-0 anchors outside zoomed spans.
+
+    Returns 1-indexed ``(global_idx, timestamp, data_url)`` tuples preserving ``G01..GN`` IDs.
+    """
     if max_count <= 0 or not coarse.data_urls:
         return []
-    candidates: List[Tuple[float, str]] = []
-    for ts, url in zip(coarse.timestamps, coarse.data_urls):
+    candidates: List[Tuple[int, float, str]] = []
+    for g_idx, (ts, url) in enumerate(zip(coarse.timestamps, coarse.data_urls), start=1):
         if any(s - 1.0 <= ts <= e + 1.0 for s, e in exclude_intervals):
             continue
-        candidates.append((ts, url))
+        candidates.append((g_idx, ts, url))
     if not candidates:
-        candidates = list(zip(coarse.timestamps, coarse.data_urls))
+        if allow_empty_if_covered:
+            return []
+        candidates = [
+            (g_idx, ts, url)
+            for g_idx, (ts, url) in enumerate(zip(coarse.timestamps, coarse.data_urls), start=1)
+        ]
     if len(candidates) <= max_count:
         return candidates
     step = (len(candidates) - 1) / max(1, max_count - 1) if max_count > 1 else 0.0
     idxs = [int(round(k * step)) for k in range(max_count)]
     return [candidates[i] for i in dict.fromkeys(idxs)]
+
+
+def _merge_hd_subtitles(
+    iv_sub_text: str,
+    bm25_sub_text: str,
+    max_total_chars: int = 6000,
+) -> str:
+    """Keep BOTH local zoomed-clip subtitles and global BM25 subtitles within ``max_total_chars``."""
+    def _clean(txt: str) -> str:
+        s = (txt or "").strip()
+        return "" if s == "No subtitles provided." else s
+
+    local = _clean(iv_sub_text)
+    glob = _clean(bm25_sub_text)
+    cap = max(200, int(max_total_chars))
+    if local and glob:
+        local_cap = min(1800, max(600, cap // 3))
+        if len(local) > local_cap:
+            local = local[:local_cap] + "..."
+        glob_cap = max(200, cap - len(local) - 80)
+        if len(glob) > glob_cap:
+            glob = glob[:glob_cap] + "..."
+        return (
+            f"[Zoomed Clip Subtitles]\n{local}\n\n"
+            f"[Global Relevant Subtitles (BM25)]\n{glob}"
+        )
+    if local:
+        return local[:cap] + ("..." if len(local) > cap else "")
+    if glob:
+        return glob[:cap] + ("..." if len(glob) > cap else "")
+    return ""
 
 
 _GLOBAL_SCOPE_RE = re.compile(
@@ -96,6 +137,7 @@ class PixelGroundedAgent:
         enable_spatial_crop: bool = True,
         enable_confidence_fusion: bool = True,
         enable_cross_question_memory: bool = True,
+        enable_hybrid_context: bool = True,
         verbose: bool = False,
     ) -> None:
         self.llm_client = llm_client
@@ -116,6 +158,7 @@ class PixelGroundedAgent:
         self.enable_spatial_crop = bool(enable_spatial_crop)
         self.enable_confidence_fusion = bool(enable_confidence_fusion)
         self.enable_cross_question_memory = bool(enable_cross_question_memory)
+        self.enable_hybrid_context = bool(enable_hybrid_context)
         self.verbose = bool(verbose)
 
         self.anchor_cache = CoarseAnchorCache(max_entries=2)
@@ -131,38 +174,71 @@ class PixelGroundedAgent:
         is_mcq: bool,
         opts: List[str],
         ledger_text: str = "",
-        context_frames: Optional[List[Tuple[float, str]]] = None,
+        context_frames: Optional[List[Tuple[int, float, str]]] = None,
         contrastive_hint: str = "",
         crop_label: str = "",
         is_global_scope: bool = False,
+        hybrid_chronological: bool = False,
     ) -> List[Dict[str, Any]]:
-        header_lines = [
-            f"Video duration: {duration_sec:.1f}s.",
-            f"Below are {len(anchors.data_urls)} video frames labeled with Anchor IDs and timestamps.",
-        ]
-        if crop_label:
-            header_lines.append(f"Note: These frames are spatially zoomed on region `{crop_label}`.")
-        if is_global_scope and context_frames:
+        use_hybrid = bool(hybrid_chronological and context_frames)
+        header_lines = [f"Video duration: {duration_sec:.1f}s."]
+        if use_hybrid and context_frames:
             header_lines.append(
-                "Note: Absence of an object in this zoomed clip does NOT mean it never appeared elsewhere "
-                "in the video; consider both Global Context Anchors and Zoomed Frames."
+                f"Below are {len(context_frames) + len(anchors.data_urls)} frames in chronological order across the FULL video: "
+                f"{len(context_frames)} Global Context Anchors (Gxx, low-res timeline) interleaved with "
+                f"{len(anchors.data_urls)} Zoomed Inspection Frames (Fxx [HD], high detail)."
             )
+            header_lines.append(
+                "Use BOTH global context anchors (Gxx) and high-detail zoomed frames (Fxx [HD]) together; "
+                "absence of an object in a zoomed clip does NOT mean it never appeared elsewhere in the video."
+            )
+        else:
+            header_lines.append(
+                f"Below are {len(anchors.data_urls)} video frames labeled with Anchor IDs and timestamps."
+            )
+            if is_global_scope and context_frames:
+                header_lines.append(
+                    "Note: Absence of an object in this zoomed clip does NOT mean it never appeared elsewhere "
+                    "in the video; consider both Global Context Anchors and Zoomed Frames."
+                )
+        if crop_label:
+            header_lines.append(f"Note: The Fxx [HD] frames are spatially zoomed on region `{crop_label}`.")
         if ledger_text:
             header_lines.append(f"\nPrior Evidence Ledger:\n{ledger_text}")
         if sub_text and sub_text != "No subtitles provided.":
             header_lines.append(f"\nRelevant Transcript / Memory:\n{sub_text}")
 
         content: List[Dict[str, Any]] = [{"type": "text", "text": "\n".join(header_lines)}]
-        if context_frames:
-            content.append({"type": "text", "text": "\n[Global Context Anchors (low-res reference)]"})
-            for ts, url in context_frames:
-                content.append({"type": "text", "text": f"CTX [{ts:.1f}s]"})
+        if use_hybrid and context_frames:
+            content.append(
+                {
+                    "type": "text",
+                    "text": (
+                        f"\n[Zoomed Inspection Frames (high detail) — Hybrid-Resolution Chronological Timeline: "
+                        f"{len(context_frames)} Global (Gxx) + {len(anchors.data_urls)} HD (Fxx)]"
+                    ),
+                }
+            )
+            interleaved: List[Tuple[float, int, str, str]] = []
+            for g_idx, ts, url in context_frames:
+                interleaved.append((float(ts), 0, f"G{g_idx:02d} [{ts:.1f}s]", url))
+            for f_idx, (ts, url) in enumerate(zip(anchors.timestamps, anchors.data_urls), start=1):
+                interleaved.append((float(ts), 1, f"F{f_idx:02d} [{ts:.1f}s HD]", url))
+            interleaved.sort(key=lambda item: (item[0], item[1], item[2]))
+            for _, _, label, url in interleaved:
+                content.append({"type": "text", "text": label})
                 content.append({"type": "image_url", "image_url": {"url": url}})
-            content.append({"type": "text", "text": "\n[Zoomed Inspection Frames (high detail)]"})
+        else:
+            if context_frames:
+                content.append({"type": "text", "text": "\n[Global Context Anchors (low-res reference)]"})
+                for _, ts, url in context_frames:
+                    content.append({"type": "text", "text": f"CTX [{ts:.1f}s]"})
+                    content.append({"type": "image_url", "image_url": {"url": url}})
+                content.append({"type": "text", "text": "\n[Zoomed Inspection Frames (high detail)]"})
 
-        for idx, (ts, url) in enumerate(zip(anchors.timestamps, anchors.data_urls), start=1):
-            content.append({"type": "text", "text": f"F{idx:02d} [{ts:.1f}s]"})
-            content.append({"type": "image_url", "image_url": {"url": url}})
+            for idx, (ts, url) in enumerate(zip(anchors.timestamps, anchors.data_urls), start=1):
+                content.append({"type": "text", "text": f"F{idx:02d} [{ts:.1f}s]"})
+                content.append({"type": "image_url", "image_url": {"url": url}})
 
         if is_mcq:
             opts_str = ", ".join(opts)
@@ -425,12 +501,31 @@ class PixelGroundedAgent:
 
                 spans_only = [(s, e) for s, e, _ in plan.intervals_with_fps]
                 iv_sub_text = retrieve_interval_subtitles(subtitles, spans_only)
-                ctx_count = (
-                    min(12, max(self.context_anchors, self.hw_max_images - len(hd_urls)))
-                    if is_global_scope
-                    else self.context_anchors
-                )
-                ctx_frames = _select_context_anchors(coarse_anchors, spans_only, ctx_count)
+                max_ctx_slots = max(0, self.hw_max_images - len(hd_urls))
+                if self.enable_hybrid_context:
+                    ctx_frames = _select_context_anchors(
+                        coarse_anchors,
+                        spans_only,
+                        max_ctx_slots,
+                        allow_empty_if_covered=True,
+                    )
+                    hd_sub_text = _merge_hd_subtitles(
+                        iv_sub_text, bm25_sub_text, self.max_subtitle_chars
+                    )
+                else:
+                    ctx_count = (
+                        min(12, max(self.context_anchors, max_ctx_slots))
+                        if is_global_scope
+                        else self.context_anchors
+                    )
+                    ctx_count = min(ctx_count, max_ctx_slots)
+                    ctx_frames = _select_context_anchors(
+                        coarse_anchors,
+                        spans_only,
+                        ctx_count,
+                        allow_empty_if_covered=False,
+                    )
+                    hd_sub_text = iv_sub_text or bm25_sub_text[:1500]
 
                 hd_anchors = AnchorSet(
                     data_urls=hd_urls,
@@ -453,12 +548,12 @@ class PixelGroundedAgent:
                             "using the high-detail frames below."
                         )
 
-                # One-Turn Frame Release: brand new message list dropping all prior pixels.
+                # One-Turn Frame Release for prior HD pixels; optionally interleave full Turn-0 global anchors.
                 hd_messages = self._build_eval_messages(
                     question=question,
                     anchors=hd_anchors,
                     duration_sec=dur,
-                    sub_text=iv_sub_text or bm25_sub_text[:1500],
+                    sub_text=hd_sub_text,
                     is_mcq=is_mcq,
                     opts=opts,
                     ledger_text=ledger.format_compact(),
@@ -466,6 +561,7 @@ class PixelGroundedAgent:
                     contrastive_hint=contrastive_hint,
                     crop_label=plan.crop_region or "",
                     is_global_scope=is_global_scope,
+                    hybrid_chronological=self.enable_hybrid_context,
                 )
                 hd_resp = call_chat_with_retry(
                     self.llm_client,
@@ -517,6 +613,8 @@ class PixelGroundedAgent:
                         "timestamp_recovered": plan.timestamp_recovered,
                         "global_jump": plan.global_jump_applied,
                         "frames_used": frames_new,
+                        "context_frames_reused": len(ctx_frames),
+                        "total_prompt_images": len(ctx_frames) + frames_new,
                         "candidate_answer": res_t.answer,
                         "margin": res_t.margin,
                         "duration": round(t1 - t0, 3),
@@ -525,7 +623,8 @@ class PixelGroundedAgent:
                 if self.verbose:
                     print(
                         f"[PixelAgent {session_id} | T{turn}] action={plan.action} spans={spans_only} "
-                        f"@{plan.max_edge}px frames={frames_new} -> ans={res_t.answer!r} margin={res_t.margin:.3f}",
+                        f"@{plan.max_edge}px frames={frames_new} ctx_reused={len(ctx_frames)} "
+                        f"prompt_imgs={len(ctx_frames) + frames_new} -> ans={res_t.answer!r} margin={res_t.margin:.3f}",
                         flush=True,
                     )
 

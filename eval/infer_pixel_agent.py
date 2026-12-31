@@ -55,6 +55,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--enable_spatial_crop", type=_str2bool, default=True)
     p.add_argument("--enable_confidence_fusion", type=_str2bool, default=True)
     p.add_argument("--enable_cross_question_memory", type=_str2bool, default=True)
+    p.add_argument("--enable_hybrid_context", type=_str2bool, default=True)
 
     p.add_argument("--data_start", type=int, default=0)
     p.add_argument("--data_end", type=int, default=-1)
@@ -92,6 +93,7 @@ def main(argv: Optional[List[str]] = None) -> Dict[str, Any]:
         enable_spatial_crop=args.enable_spatial_crop,
         enable_confidence_fusion=args.enable_confidence_fusion,
         enable_cross_question_memory=args.enable_cross_question_memory,
+        enable_hybrid_context=args.enable_hybrid_context,
         verbose=args.verbose,
     )
 
